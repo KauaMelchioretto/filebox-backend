@@ -1,4 +1,4 @@
-module github.com/compsteam/filebox-backend
+module github.com/KauaMelchioretto/filebox-backend
 
 go 1.27.5
 

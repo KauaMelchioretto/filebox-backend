@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 func newStore(t *testing.T) (*Store, string) {

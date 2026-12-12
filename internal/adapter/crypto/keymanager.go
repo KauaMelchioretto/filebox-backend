@@ -4,8 +4,8 @@ import (
 	"crypto/cipher"
 	"fmt"
 
-	"github.com/compsteam/filebox-backend/internal/app"
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/app"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 const (

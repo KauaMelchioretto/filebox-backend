@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 	msqlite "modernc.org/sqlite"
 )
 

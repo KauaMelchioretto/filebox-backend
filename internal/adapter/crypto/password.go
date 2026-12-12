@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/compsteam/filebox-backend/internal/app"
+	"github.com/KauaMelchioretto/filebox-backend/internal/app"
 	"golang.org/x/crypto/argon2"
 )
 

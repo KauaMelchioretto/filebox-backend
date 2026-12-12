@@ -8,7 +8,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/compsteam/filebox-backend/internal/app"
+	"github.com/KauaMelchioretto/filebox-backend/internal/app"
 	"github.com/klauspost/compress/zstd"
 )
 

@@ -7,7 +7,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 // UserRepository persists users. Nicknames are unique case-insensitively.

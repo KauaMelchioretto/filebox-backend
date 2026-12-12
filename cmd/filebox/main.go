@@ -16,13 +16,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/compsteam/filebox-backend/internal/adapter/blobstore"
-	"github.com/compsteam/filebox-backend/internal/adapter/compress"
-	"github.com/compsteam/filebox-backend/internal/adapter/crypto"
-	"github.com/compsteam/filebox-backend/internal/adapter/httpapi"
-	"github.com/compsteam/filebox-backend/internal/adapter/memstore"
-	"github.com/compsteam/filebox-backend/internal/adapter/sqlite"
-	"github.com/compsteam/filebox-backend/internal/app"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/blobstore"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/compress"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/crypto"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/httpapi"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/memstore"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/sqlite"
+	"github.com/KauaMelchioretto/filebox-backend/internal/app"
 )
 
 func main() {

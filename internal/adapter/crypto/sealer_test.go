@@ -12,7 +12,7 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 const testDocID = "0b6c8f9e-4a2d-4c1b-9e3f-2a7d5c8b1e40"

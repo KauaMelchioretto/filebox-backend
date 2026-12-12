@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 // maxTrackedNicknames bounds the login-failure table: when it is full, entries that are

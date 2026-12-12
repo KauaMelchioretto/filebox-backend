@@ -1,29 +1,178 @@
 # filebox-backend
 
-Encrypted, compressed personal document storage, built to run in Docker on a low-end ARM64 TV box.
+API de armazenamento pessoal de documentos **compactados e criptografados**, feita para rodar em
+Docker num **tvbox ARM64 de baixo custo** (projeto educacional).
 
-* API contract (API-first): [`api/openapi.yaml`](api/openapi.yaml)
-* Architecture and storage format: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+Cada usuário cria uma conta com `apelido` e `senha`, recebe um token e só enxerga os próprios
+documentos. Os arquivos são compactados com zstd e cifrados com AES-256-GCM, usando uma chave
+própria do usuário, que é protegida pela senha dele.
 
-## Running
+* Contrato da API (API-first): [`api/openapi.yaml`](api/openapi.yaml)
+* Arquitetura e formato de armazenamento: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
-Local: `FILEBOX_DATA_DIR=./data go run ./cmd/filebox` (default data dir is `/data`).
+## Status — v0.1 (MVP)
 
-| Variable | Default |
+| Item | Estado |
+|---|---|
+| Cadastro, login com token e logout | ✅ |
+| Upload simples (streaming) e upload retomável em partes | ✅ |
+| Compactação zstd e criptografia por usuário (envelope encryption) | ✅ |
+| Listagem, metadados, download e exclusão de documentos | ✅ |
+| Download com link de uso único (ticket) | ✅ |
+| Isolamento entre usuários (documento de outro usuário responde `404`) | ✅ |
+| Imagem Docker `scratch` (~12 MB) rodando no tvbox | ✅ |
+| Acesso externo via Tailscale Funnel | ✅ |
+| Testes automatizados (adapters, casos de uso e fluxo HTTP) | ✅ |
+| Frontend, CI/CD | 🔜 ver [Roadmap](#roadmap) |
+
+## Como funciona
+
+```
+cliente ──HTTP──▶ httpapi ──▶ casos de uso (app) ──▶ ports
+                                                     ├─ crypto     Argon2id, chave do usuário, cifra em blocos
+                                                     ├─ compress   zstd / gzip
+                                                     ├─ sqlite     usuários e metadados (modernc, Go puro)
+                                                     ├─ blobstore  arquivos cifrados no disco (gravação atômica)
+                                                     └─ memstore   sessões e tickets em memória
+```
+
+* **Clean/hexagonal architecture:** `domain` (regras) ← `app` (casos de uso + interfaces) ← `adapter/*`.
+* **Chaves:** cada usuário tem uma chave de dados (DEK) aleatória, cifrada com uma chave derivada da
+  senha (Argon2id). A DEK aberta fica **só na memória**, durante a sessão. Sem a senha do dono, nem
+  quem tem acesso ao disco lê os documentos.
+* **Metadados cifrados:** nome, tipo e hash do arquivo ficam cifrados no banco; ficam legíveis apenas
+  tamanhos e datas.
+* **Streaming de ponta a ponta:** memória constante, sem arquivo temporário em texto puro.
+* **Download rápido:** com `Accept-Encoding: zstd`, o servidor envia o zstd armazenado sem
+  descompactar.
+
+### Desempenho medido no tvbox (Cortex-A53 4×1,2 GHz, 874 MB RAM, eMMC, 100 Mbit/s)
+
+| Etapa | Velocidade |
+|---|---|
+| Rede (gargalo) | ~9–11 MB/s |
+| zstd nível 6 / 3 | 57 / 80 MB/s |
+| AES-256-GCM | ~500 MB/s |
+| Leitura do eMMC | 135 MB/s |
+
+Exemplo: um backup `.bak` de 3,3 GB leva ~5,5 min enviado cru e ~30 s se o cliente compactar antes
+de enviar; backups de banco ocupam ~2–7% do tamanho original.
+
+## Endpoints
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/healthz`, `/readyz` | Saúde e prontidão |
+| POST | `/v1/auth/register` | Cria usuário `{nickname, password}` |
+| POST | `/v1/auth/login` | Retorna `access_token` (Bearer) |
+| POST | `/v1/auth/logout` | Revoga o token |
+| GET | `/v1/me` | Usuário e uso de armazenamento |
+| GET / POST | `/v1/documents` | Lista / envia (corpo cru; `Content-Encoding` identity, gzip ou zstd) |
+| GET / DELETE | `/v1/documents/{id}` | Metadados / exclui |
+| GET | `/v1/documents/{id}/content` | Baixa o documento |
+| POST | `/v1/documents/{id}/download-ticket` | Cria link de download de uso único |
+| GET | `/v1/downloads/{ticket}` | Baixa pelo ticket (sem header de auth) |
+| POST | `/v1/uploads` | Inicia upload retomável |
+| GET / DELETE | `/v1/uploads/{id}` | Progresso / cancela |
+| PUT | `/v1/uploads/{id}/chunks/{index}` | Envia uma parte |
+| POST | `/v1/uploads/{id}/complete` | Finaliza e cria o documento |
+
+Erros seguem a RFC 9457 (`application/problem+json`) com um campo `code` estável.
+
+## Rodando localmente
+
+Requer Go 1.27+.
+
+```sh
+FILEBOX_DATA_DIR=./data go run ./cmd/filebox     # sobe em :8080
+go test ./...                                     # testes
+```
+
+| Variável | Padrão |
 |---|---|
 | `FILEBOX_ADDR` | `:8080` |
 | `FILEBOX_DATA_DIR` | `/data` |
-| `FILEBOX_CORS_ORIGINS` | empty (comma-separated origins) |
-| `FILEBOX_MAX_UPLOAD_BYTES` | 5 GiB (bytes) |
-| `FILEBOX_MIN_FREE_BYTES` | 512 MiB (bytes) |
+| `FILEBOX_CORS_ORIGINS` | vazio (origens separadas por vírgula) |
+| `FILEBOX_MAX_UPLOAD_BYTES` | 5 GiB (em bytes) |
+| `FILEBOX_MIN_FREE_BYTES` | 512 MiB (em bytes) |
 | `FILEBOX_ARGON2_MEMORY_KIB` | 65536 |
 
-Docker: `cd deploy && cp .env.example .env && mkdir -p data && sudo chown 65532:65532 data && docker compose up -d --build`
-(listens on 127.0.0.1:8081). Without Go on the box, cross-compile `dist/filebox-linux-arm64`
-and build with `docker build -f deploy/Dockerfile.prebuilt -t filebox-backend:local .`.
+## Deploy no tvbox (Docker)
+
+O tvbox não tem Go nem memória para compilar, então o binário é compilado no PC e a imagem é
+montada na box apenas com ele:
 
 ```sh
-curl -X POST localhost:8081/v1/auth/register -H 'Content-Type: application/json' -d '{"nickname":"me","password":"s3cret-pass"}'
-TOKEN=$(curl -s localhost:8081/v1/auth/login -H 'Content-Type: application/json' -d '{"nickname":"me","password":"s3cret-pass"}' | jq -r .access_token)
-curl -X POST "localhost:8081/v1/documents?name=a.txt" -H "Authorization: Bearer $TOKEN" --data-binary @a.txt
+# no PC
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/filebox-linux-arm64 ./cmd/filebox
+scp dist/filebox-linux-arm64 compsteam@<tvbox>:filebox/dist/
+scp deploy/Dockerfile.prebuilt compsteam@<tvbox>:filebox/Dockerfile
+
+# na box (~/filebox, com docker-compose.yml e .env de deploy/)
+sudo docker build -t filebox-backend:local .
+sudo docker compose up -d
 ```
+
+* O container escuta só em `127.0.0.1:8081`; os dados ficam em `~/filebox/data` (dono uid `65532`).
+* Para publicar com HTTPS na internet pelo container do Tailscale:
+  `sudo docker exec vpn-tailscale tailscale funnel --bg 8081`
+  (para desligar: `tailscale funnel --https=443 off`).
+* O `Dockerfile` da raiz é multi-stage (compila e gera a imagem `scratch`), para uso em CI.
+
+## Testando a API
+
+```sh
+API=https://<seu-host>.ts.net
+curl -X POST $API/v1/auth/register -H 'Content-Type: application/json' -d '{"nickname":"eu","password":"senha-forte-123"}'
+TOKEN=$(curl -s -X POST $API/v1/auth/login -H 'Content-Type: application/json' -d '{"nickname":"eu","password":"senha-forte-123"}' | jq -r .access_token)
+curl -X POST "$API/v1/documents?name=a.txt" -H "Authorization: Bearer $TOKEN" --data-binary @a.txt
+zstd -c grande.bak | curl -X POST "$API/v1/documents?name=grande.bak" -H "Authorization: Bearer $TOKEN" -H 'Content-Encoding: zstd' --data-binary @-
+curl -H "Authorization: Bearer $TOKEN" $API/v1/documents
+curl --compressed -H "Authorization: Bearer $TOKEN" -o saida.txt $API/v1/documents/<id>/content
+```
+
+### Consultando o banco (somente leitura)
+
+A imagem é `scratch` (sem shell), então use um container temporário na box:
+
+```sh
+sudo docker run --rm -it -v /home/compsteam/filebox/data:/data alpine:3.20 \
+  sh -c "apk add -q sqlite && sqlite3 /data/filebox.db"
+```
+
+## Limitações conhecidas
+
+* Reiniciar o container desloga todos (as chaves abertas só existem na memória) — intencional.
+* Senha esquecida = documentos irrecuperáveis (ainda sem chave de recuperação).
+* Qualquer pessoa com a URL pública pode se cadastrar.
+* Cobertura de testes do upload retomável na camada `app` ainda baixa (coberto pelo teste HTTP).
+
+## Roadmap
+
+**Próximos passos**
+- [ ] **Frontend** `filebox-frontend` em React (último estável) + Vite: login, lista, upload com
+      arrastar-e-soltar, compactação no navegador (`CompressionStream`), barra de progresso;
+      hospedagem na Vercel apontando para a URL do Funnel.
+- [ ] **CI/CD com GitHub Actions:** lint (golangci-lint), testes com cobertura mínima, validação do
+      OpenAPI, build multi-arch (amd64/arm64), release com release-please e imagem no GHCR.
+- [ ] **Script de deploy** (`deploy/deploy-tvbox.sh`): compilar, copiar e subir com um comando.
+- [ ] **Controle de cadastro:** desligar registro aberto ou usar convites.
+
+**Segurança e dados**
+- [ ] Troca de senha (apenas recifra a chave do usuário) e chave de recuperação exibida no cadastro.
+- [ ] Limite de requisições por IP, além do bloqueio por apelido já existente.
+- [ ] Rotina de verificação periódica dos arquivos (detecta corrupção no eMMC pela autenticação do AES-GCM).
+- [ ] Backup externo cifrado (ex.: rclone para nuvem; os dados já saem cifrados).
+
+**Desempenho e armazenamento**
+- [ ] Cliente CLI que compacta com zstd antes de enviar (~10× mais rápido em arquivos grandes).
+- [ ] Deduplicação por usuário (mesmo arquivo guardado uma vez).
+- [ ] Download retomável (`Range`).
+- [ ] Suporte a HD/SSD externo via USB para mais espaço e menos desgaste do eMMC.
+- [ ] Mais variáveis de configuração (níveis de zstd, TTLs, limites de upload) e métricas.
+
+## Contribuindo
+
+Commits seguem [Conventional Commits](https://www.conventionalcommits.org/)
+(`feat`, `fix`, `docs`, `test`, `refactor`, `build`, `ci`, `chore`), e o desenvolvimento é guiado por
+testes (TDD).

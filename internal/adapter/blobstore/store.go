@@ -14,8 +14,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/compsteam/filebox-backend/internal/app"
-	"github.com/compsteam/filebox-backend/internal/domain"
+	"github.com/KauaMelchioretto/filebox-backend/internal/app"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 var _ app.BlobStore = (*Store)(nil)
