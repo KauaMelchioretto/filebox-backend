@@ -34,13 +34,17 @@ var (
 // RetryAfterError carries how long a caller must wait; it unwraps to ErrTooManyAttempts.
 type RetryAfterError struct{ After time.Duration }
 
-func (e *RetryAfterError) Error() string { return fmt.Sprintf("too many attempts, retry after %s", e.After) }
+func (e *RetryAfterError) Error() string {
+	return fmt.Sprintf("too many attempts, retry after %s", e.After)
+}
 func (e *RetryAfterError) Unwrap() error { return ErrTooManyAttempts }
 
 // OutOfOrderError tells the client which chunk index the server expects next.
 type OutOfOrderError struct{ Expected int }
 
-func (e *OutOfOrderError) Error() string { return fmt.Sprintf("chunk out of order, expected %d", e.Expected) }
+func (e *OutOfOrderError) Error() string {
+	return fmt.Sprintf("chunk out of order, expected %d", e.Expected)
+}
 func (e *OutOfOrderError) Unwrap() error { return ErrOutOfOrder }
 
 // Encoding is how a client's upload bytes are compressed on the wire.

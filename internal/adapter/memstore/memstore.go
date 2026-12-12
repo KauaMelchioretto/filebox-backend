@@ -1,0 +1,172 @@
+// Package memstore holds sessions and single-use download tickets in memory.
+// Entries are keyed by the SHA-256 of their bearer token; the raw token is never stored.
+package memstore
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/compsteam/filebox-backend/internal/app"
+	"github.com/compsteam/filebox-backend/internal/domain"
+)
+
+var (
+	_ app.SessionStore = (*SessionStore)(nil)
+	_ app.TicketStore  = (*TicketStore)(nil)
+)
+
+type key [sha256.Size]byte
+
+func hashToken(token string) key { return sha256.Sum256([]byte(token)) }
+
+// newToken returns a token with 32 random bytes encoded as base64url, and its store key.
+func newToken() (string, key, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", key{}, fmt.Errorf("memstore: generate token: %w", err)
+	}
+	tok := base64.RawURLEncoding.EncodeToString(b[:])
+	return tok, hashToken(tok), nil
+}
+
+func zero(b []byte) { clear(b) }
+
+type sessionEntry struct {
+	s        domain.Session
+	lastSeen time.Time
+}
+
+// SessionStore implements app.SessionStore.
+type SessionStore struct {
+	mu    sync.Mutex
+	clock app.Clock
+	idle  time.Duration
+	m     map[key]*sessionEntry
+}
+
+// NewSessionStore returns a store whose sessions expire after idle without use
+// (and at their absolute ExpiresAt).
+func NewSessionStore(clock app.Clock, idle time.Duration) *SessionStore {
+	return &SessionStore{clock: clock, idle: idle, m: make(map[key]*sessionEntry)}
+}
+
+// Create stores s and returns its bearer token. The store takes ownership of s.DEK
+// (it is not copied) so that Delete and Sweep can wipe it.
+func (st *SessionStore) Create(s domain.Session) (string, error) {
+	tok, k, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.m[k] = &sessionEntry{s: s, lastSeen: st.clock.Now()}
+	return tok, nil
+}
+
+func (e *sessionEntry) dead(now time.Time, idle time.Duration) bool {
+	return now.After(e.s.ExpiresAt) || now.Sub(e.lastSeen) > idle
+}
+
+// Get returns the session for token and refreshes its idle timer. Unknown, absolutely
+// expired and idle-expired tokens return domain.ErrUnauthorized.
+func (st *SessionStore) Get(token string) (domain.Session, error) {
+	k := hashToken(token)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	e, ok := st.m[k]
+	if !ok {
+		return domain.Session{}, fmt.Errorf("session: %w", domain.ErrUnauthorized)
+	}
+	now := st.clock.Now()
+	if e.dead(now, st.idle) {
+		zero(e.s.DEK)
+		delete(st.m, k)
+		return domain.Session{}, fmt.Errorf("session expired: %w", domain.ErrUnauthorized)
+	}
+	e.lastSeen = now
+	return e.s, nil
+}
+
+// Delete revokes the token and wipes the session's DEK. Unknown tokens are ignored.
+func (st *SessionStore) Delete(token string) {
+	k := hashToken(token)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if e, ok := st.m[k]; ok {
+		zero(e.s.DEK)
+		delete(st.m, k)
+	}
+}
+
+// Sweep removes expired sessions, wiping their DEKs.
+func (st *SessionStore) Sweep() {
+	now := st.clock.Now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for k, e := range st.m {
+		if e.dead(now, st.idle) {
+			zero(e.s.DEK)
+			delete(st.m, k)
+		}
+	}
+}
+
+// TicketStore implements app.TicketStore.
+type TicketStore struct {
+	mu    sync.Mutex
+	clock app.Clock
+	m     map[key]domain.Ticket
+}
+
+// NewTicketStore returns an empty ticket store.
+func NewTicketStore(clock app.Clock) *TicketStore {
+	return &TicketStore{clock: clock, m: make(map[key]domain.Ticket)}
+}
+
+// Create stores t and returns its single-use ticket string. The store takes ownership
+// of t.DEK (it is not copied).
+func (ts *TicketStore) Create(t domain.Ticket) (string, error) {
+	tok, k, err := newToken()
+	if err != nil {
+		return "", err
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.m[k] = t
+	return tok, nil
+}
+
+// Take returns and removes the ticket. Unknown, already used and expired tickets
+// return domain.ErrNotFound.
+func (ts *TicketStore) Take(ticket string) (domain.Ticket, error) {
+	k := hashToken(ticket)
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	t, ok := ts.m[k]
+	if !ok {
+		return domain.Ticket{}, fmt.Errorf("ticket: %w", domain.ErrNotFound)
+	}
+	delete(ts.m, k)
+	if ts.clock.Now().After(t.ExpiresAt) {
+		zero(t.DEK)
+		return domain.Ticket{}, fmt.Errorf("ticket expired: %w", domain.ErrNotFound)
+	}
+	return t, nil
+}
+
+// Sweep removes expired tickets, wiping their DEKs.
+func (ts *TicketStore) Sweep() {
+	now := ts.clock.Now()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for k, t := range ts.m {
+		if now.After(t.ExpiresAt) {
+			zero(t.DEK)
+			delete(ts.m, k)
+		}
+	}
+}
