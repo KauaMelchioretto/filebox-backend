@@ -1,0 +1,5 @@
+.git
+dist
+deploy/data
+deploy/.env
+**/*_test.go
