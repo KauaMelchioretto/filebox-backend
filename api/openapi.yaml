@@ -1,0 +1,541 @@
+openapi: 3.1.0
+info:
+  title: Filebox API
+  version: 0.1.0
+  summary: Encrypted, compressed personal document storage designed for low-end ARM boxes.
+  description: |
+    Filebox stores documents per user. Every document is compressed (zstd) and then
+    encrypted (AES-256-GCM, chunked STREAM construction) with a per-user data key.
+    The data key is wrapped with a key derived from the user's password (Argon2id), so
+    documents cannot be read from disk without the owner's password.
+
+    ## Conventions
+    * All JSON bodies use `snake_case`.
+    * Errors use RFC 9457 `application/problem+json` with a stable machine `code`.
+    * Authenticated endpoints take `Authorization: Bearer <access_token>`.
+    * A document that does not exist and a document owned by someone else both
+      answer `404 Not Found`: the API never confirms that another user's id exists.
+    * Uploads may be sent already compressed by the client (`gzip` or `zstd`), which
+      is the fastest path on a 100 Mbit/s link. The server always stores zstd.
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: health
+  - name: auth
+  - name: documents
+  - name: uploads
+  - name: downloads
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: The process is alive.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+  /readyz:
+    get:
+      tags: [health]
+      operationId: getReadiness
+      summary: Readiness probe (database reachable, enough free disk)
+      security: []
+      responses:
+        "200":
+          description: Ready to serve.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "503":
+          $ref: "#/components/responses/Problem"
+
+  /v1/auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Create a user with a nickname and a password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "201":
+          description: User created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /v1/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Exchange nickname and password for an access token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: Authenticated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Token" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "429":
+          description: Too many failed attempts for this nickname.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds until the next attempt is allowed.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+  /v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke the current access token
+      responses:
+        "204": { description: Token revoked. }
+        "401": { $ref: "#/components/responses/Problem" }
+  /v1/me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      summary: Current user and storage usage
+      responses:
+        "200":
+          description: The authenticated user.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+        "401": { $ref: "#/components/responses/Problem" }
+
+  /v1/documents:
+    get:
+      tags: [documents]
+      operationId: listDocuments
+      summary: List the caller's documents, newest first
+      responses:
+        "200":
+          description: The caller's documents.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentList" }
+        "401": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [documents]
+      operationId: uploadDocument
+      summary: Upload a document in a single streamed request
+      description: |
+        The request body is the raw document, optionally compressed as declared by
+        `Content-Encoding`. Suited to `curl` and scripts; browsers should prefer the
+        resumable `/v1/uploads` flow for large files.
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 255 }
+          description: Original file name.
+        - name: Content-Type
+          in: header
+          required: false
+          schema: { type: string, default: application/octet-stream }
+        - name: Content-Encoding
+          in: header
+          required: false
+          schema: { $ref: "#/components/schemas/ContentEncoding" }
+        - name: X-Content-SHA256
+          in: header
+          required: false
+          description: Hex SHA-256 of the original (uncompressed) bytes; verified by the server.
+          schema: { $ref: "#/components/schemas/Sha256" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "201":
+          description: Stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Document" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "507": { $ref: "#/components/responses/Problem" }
+  /v1/documents/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags: [documents]
+      operationId: getDocument
+      summary: Document metadata
+      responses:
+        "200":
+          description: Metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Document" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [documents]
+      operationId: deleteDocument
+      summary: Delete a document and its stored content
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/documents/{id}/content:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags: [documents]
+      operationId: getDocumentContent
+      summary: Download the original document bytes
+      description: |
+        When the request's `Accept-Encoding` includes `zstd`, the stored zstd stream
+        is sent as is with `Content-Encoding: zstd` (fastest). Otherwise the server
+        decompresses and sends the original bytes.
+      responses:
+        "200": { $ref: "#/components/responses/Content" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/documents/{id}/download-ticket:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    post:
+      tags: [downloads]
+      operationId: createDownloadTicket
+      summary: Create a single-use, short-lived download link
+      description: |
+        Browsers cannot attach an `Authorization` header to a plain link. The ticket
+        URL needs no header, works once and expires after about a minute.
+      responses:
+        "201":
+          description: Ticket created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DownloadTicket" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/downloads/{ticket}:
+    get:
+      tags: [downloads]
+      operationId: downloadByTicket
+      summary: Download a document with a ticket
+      security: []
+      parameters:
+        - name: ticket
+          in: path
+          required: true
+          schema: { type: string, minLength: 16, maxLength: 128 }
+      responses:
+        "200": { $ref: "#/components/responses/Content" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /v1/uploads:
+    post:
+      tags: [uploads]
+      operationId: createUpload
+      summary: Start a resumable, chunked upload
+      description: |
+        Chunks are the client's (optionally compressed) byte stream cut into pieces of
+        at most `chunk_size` bytes, sent in order. A retried chunk whose index is lower
+        than `next_index` is acknowledged without being applied again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadCreate" }
+      responses:
+        "201":
+          description: Upload session created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        "507": { $ref: "#/components/responses/Problem" }
+  /v1/uploads/{id}:
+    parameters:
+      - $ref: "#/components/parameters/UploadId"
+    get:
+      tags: [uploads]
+      operationId: getUpload
+      summary: Upload progress, used to resume
+      responses:
+        "200":
+          description: Upload state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [uploads]
+      operationId: abortUpload
+      summary: Abort an upload and discard what was received
+      responses:
+        "204": { description: Aborted. }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/uploads/{id}/chunks/{index}:
+    parameters:
+      - $ref: "#/components/parameters/UploadId"
+      - name: index
+        in: path
+        required: true
+        schema: { type: integer, minimum: 0 }
+    put:
+      tags: [uploads]
+      operationId: putUploadChunk
+      summary: Send one chunk
+      parameters:
+        - name: X-Chunk-SHA256
+          in: header
+          required: false
+          description: Hex SHA-256 of this chunk's bytes as sent.
+          schema: { $ref: "#/components/schemas/Sha256" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Chunk applied (or already applied).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "507": { $ref: "#/components/responses/Problem" }
+  /v1/uploads/{id}/complete:
+    parameters:
+      - $ref: "#/components/parameters/UploadId"
+    post:
+      tags: [uploads]
+      operationId: completeUpload
+      summary: Finish an upload and create the document
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadComplete" }
+      responses:
+        "201":
+          description: Document stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Document" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Opaque access token from `POST /v1/auth/login`.
+  parameters:
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Id" }
+    UploadId:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Id" }
+  responses:
+    Problem:
+      description: Error (RFC 9457).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Content:
+      description: Document bytes.
+      headers:
+        Content-Disposition:
+          schema: { type: string }
+          description: "`attachment` with the original file name (RFC 6266 `filename*`)."
+        Content-Encoding:
+          schema: { type: string, enum: [zstd] }
+          description: Present only when the stored zstd stream is sent as is.
+        X-Content-SHA256:
+          schema: { $ref: "#/components/schemas/Sha256" }
+          description: SHA-256 of the original bytes, for client-side verification.
+      content:
+        application/octet-stream:
+          schema: { type: string, format: binary }
+  schemas:
+    Id:
+      type: string
+      format: uuid
+      description: Random UUID v4; never sequential.
+    Sha256:
+      type: string
+      pattern: "^[0-9a-f]{64}$"
+    ContentEncoding:
+      type: string
+      enum: [identity, gzip, zstd]
+      default: identity
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok] }
+    Credentials:
+      type: object
+      required: [nickname, password]
+      additionalProperties: false
+      properties:
+        nickname:
+          type: string
+          pattern: "^[A-Za-z0-9_.-]{3,32}$"
+          description: Unique, case-insensitive.
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    User:
+      type: object
+      required: [id, nickname, created_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        nickname: { type: string }
+        created_at: { type: string, format: date-time }
+    Token:
+      type: object
+      required: [access_token, token_type, expires_at]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, enum: [Bearer] }
+        expires_at:
+          type: string
+          format: date-time
+          description: Absolute expiry; the token also expires after a period of inactivity.
+    Usage:
+      type: object
+      required: [documents, original_bytes, stored_bytes, quota_bytes]
+      properties:
+        documents: { type: integer, minimum: 0 }
+        original_bytes: { type: integer, minimum: 0 }
+        stored_bytes: { type: integer, minimum: 0 }
+        quota_bytes:
+          type: integer
+          minimum: 0
+          description: 0 means no per-user quota.
+    Me:
+      allOf:
+        - $ref: "#/components/schemas/User"
+        - type: object
+          required: [usage]
+          properties:
+            usage: { $ref: "#/components/schemas/Usage" }
+    Document:
+      type: object
+      required: [id, name, mime_type, size, stored_size, sha256, created_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        name: { type: string }
+        mime_type: { type: string }
+        size: { type: integer, minimum: 0, description: Original size in bytes. }
+        stored_size: { type: integer, minimum: 0, description: Bytes used on disk after compression and encryption. }
+        sha256: { $ref: "#/components/schemas/Sha256" }
+        created_at: { type: string, format: date-time }
+    DocumentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Document" }
+    DownloadTicket:
+      type: object
+      required: [url, expires_at]
+      properties:
+        url: { type: string, description: "Path relative to the API base, e.g. /v1/downloads/{ticket}." }
+        expires_at: { type: string, format: date-time }
+    UploadCreate:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        mime_type: { type: string, default: application/octet-stream }
+        size: { type: integer, minimum: 0, description: Declared original size; enforced when present. }
+        encoding: { $ref: "#/components/schemas/ContentEncoding" }
+    Upload:
+      type: object
+      required: [id, chunk_size, next_index, received_bytes, expires_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        chunk_size: { type: integer, minimum: 1 }
+        next_index: { type: integer, minimum: 0 }
+        received_bytes: { type: integer, minimum: 0, description: Bytes received as sent (possibly compressed). }
+        expires_at: { type: string, format: date-time }
+    UploadComplete:
+      type: object
+      additionalProperties: false
+      properties:
+        sha256:
+          $ref: "#/components/schemas/Sha256"
+          description: SHA-256 of the original bytes; verified by the server when present.
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, default: about:blank }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          enum:
+            - invalid_request
+            - unauthorized
+            - nickname_taken
+            - invalid_credentials
+            - too_many_attempts
+            - not_found
+            - payload_too_large
+            - unsupported_encoding
+            - checksum_mismatch
+            - out_of_order
+            - insufficient_storage
+            - quota_exceeded
+            - too_many_uploads
+            - not_ready
+            - internal
