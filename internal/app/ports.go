@@ -18,6 +18,26 @@ type UserRepository interface {
 	GetByNickname(ctx context.Context, nickname string) (domain.User, error)
 	// GetByID returns domain.ErrNotFound.
 	GetByID(ctx context.Context, id string) (domain.User, error)
+	// CreateWithInvite atomically consumes the invite whose code hash is codeHash (unused,
+	// not revoked, expiring after now) and inserts u. An unusable invite returns
+	// domain.ErrInvalidInvite; a duplicate nickname returns domain.ErrNicknameTaken and
+	// leaves the invite unused.
+	CreateWithInvite(ctx context.Context, u domain.User, codeHash []byte, now time.Time) error
+	// List returns every user ordered by CreatedAt, then ID.
+	List(ctx context.Context) ([]domain.User, error)
+	// SetMaxDocuments sets (nil resets to the default) the user's document limit; domain.ErrNotFound.
+	SetMaxDocuments(ctx context.Context, id string, maxDocuments *int) error
+	// SetRole changes the user's role; domain.ErrNotFound.
+	SetRole(ctx context.Context, id string, role domain.Role) error
+}
+
+// InviteRepository persists registration invites.
+type InviteRepository interface {
+	Create(ctx context.Context, inv domain.Invite) error
+	// List returns every invite, newest first, with the nickname of the user who used it.
+	List(ctx context.Context) ([]InviteInfo, error)
+	// Revoke marks the invite revoked at at (keeping an earlier revocation); domain.ErrNotFound.
+	Revoke(ctx context.Context, id string, at time.Time) error
 }
 
 // DocumentRepository persists document rows. Every read and delete is scoped by owner:

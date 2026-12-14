@@ -36,6 +36,7 @@ func newAuthEnv() *authEnv {
 		Sessions: e.sessions,
 		Clock:    e.clock,
 		Config: AuthConfig{
+			Registration:  RegistrationOpen,
 			SessionMaxAge: 24 * time.Hour,
 			MaxFailures:   3,
 			LockoutBase:   time.Minute,
@@ -51,7 +52,7 @@ func TestRegister(t *testing.T) {
 	ctx := context.Background()
 	e := newAuthEnv()
 
-	u, err := e.svc.Register(ctx, "Alice", goodPassword)
+	u, err := e.svc.Register(ctx, "Alice", goodPassword, "")
 	wantErr(t, err, nil)
 	if !domain.ValidID(u.ID) || u.Nickname != "Alice" || !u.CreatedAt.Equal(e.clock.Now()) {
 		t.Fatalf("user = %+v", u)
@@ -82,7 +83,7 @@ func TestRegisterErrors(t *testing.T) {
 		{
 			name: "duplicate nickname, other case", nickname: "ALICE", password: goodPassword,
 			setup: func(e *authEnv) {
-				if _, err := e.svc.Register(context.Background(), "alice", goodPassword); err != nil {
+				if _, err := e.svc.Register(context.Background(), "alice", goodPassword, ""); err != nil {
 					panic(err)
 				}
 			},
@@ -112,7 +113,7 @@ func TestRegisterErrors(t *testing.T) {
 			if tc.ctx != nil {
 				ctx = tc.ctx()
 			}
-			_, err := e.svc.Register(ctx, tc.nickname, tc.password)
+			_, err := e.svc.Register(ctx, tc.nickname, tc.password, "")
 			wantErr(t, err, tc.want)
 		})
 	}
@@ -121,7 +122,7 @@ func TestRegisterErrors(t *testing.T) {
 func TestLogin(t *testing.T) {
 	ctx := context.Background()
 	e := newAuthEnv()
-	u, err := e.svc.Register(ctx, "alice", goodPassword)
+	u, err := e.svc.Register(ctx, "alice", goodPassword, "")
 	wantErr(t, err, nil)
 
 	res, err := e.svc.Login(ctx, "ALICE", goodPassword)
@@ -173,7 +174,7 @@ func TestLoginErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newAuthEnv()
-			if _, err := e.svc.Register(context.Background(), "alice", goodPassword); err != nil {
+			if _, err := e.svc.Register(context.Background(), "alice", goodPassword, ""); err != nil {
 				t.Fatal(err)
 			}
 			if tc.setup != nil {
@@ -210,7 +211,7 @@ func TestLoginUnknownNicknameSpendsComparableWork(t *testing.T) {
 func TestLoginLockout(t *testing.T) {
 	ctx := context.Background()
 	e := newAuthEnv()
-	if _, err := e.svc.Register(ctx, "alice", goodPassword); err != nil {
+	if _, err := e.svc.Register(ctx, "alice", goodPassword, ""); err != nil {
 		t.Fatal(err)
 	}
 	fail := func(nick string) error {
@@ -361,7 +362,7 @@ func TestLoginConcurrent(t *testing.T) {
 	ctx := context.Background()
 	e := newAuthEnv()
 	e.svc.Config.MaxFailures = 1000
-	if _, err := e.svc.Register(ctx, "alice", goodPassword); err != nil {
+	if _, err := e.svc.Register(ctx, "alice", goodPassword, ""); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup

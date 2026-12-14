@@ -51,6 +51,7 @@ type fakeUsers struct {
 	byNick    map[string]domain.User
 	createErr error
 	getErr    error
+	invites   *fakeInvites // consumed by CreateWithInvite; nil rejects every invite
 }
 
 func newFakeUsers() *fakeUsers { return &fakeUsers{byNick: map[string]domain.User{}} }

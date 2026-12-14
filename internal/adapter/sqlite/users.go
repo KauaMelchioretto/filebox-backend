@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 	msqlite "modernc.org/sqlite"
@@ -12,6 +13,13 @@ import (
 
 // sqliteConstraintUnique is SQLITE_CONSTRAINT_UNIQUE.
 const sqliteConstraintUnique = 2067
+
+const userColumns = `id, nickname, password_hash, wrapped_key, created_at, role, max_documents`
+
+// execer is what *sql.DB and *sql.Tx have in common for inserts.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
 // UserRepo implements app.UserRepository.
 type UserRepo struct{ db *DB }
@@ -21,15 +29,50 @@ func NewUserRepo(db *DB) *UserRepo { return &UserRepo{db: db} }
 
 // Create inserts u; a duplicate nickname (case-insensitive) yields domain.ErrNicknameTaken.
 func (r *UserRepo) Create(ctx context.Context, u domain.User) error {
-	_, err := r.db.sql.ExecContext(ctx,
-		`INSERT INTO users (id, nickname, password_hash, wrapped_key, created_at) VALUES (?, ?, ?, ?, ?)`,
-		u.ID, u.Nickname, u.PasswordHash, u.WrappedKey, toNanos(u.CreatedAt))
+	return insertUser(ctx, r.db.sql, u)
+}
+
+func insertUser(ctx context.Context, ex execer, u domain.User) error {
+	_, err := ex.ExecContext(ctx,
+		`INSERT INTO users (`+userColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Nickname, u.PasswordHash, u.WrappedKey, toNanos(u.CreatedAt),
+		string(u.Role.OrUser()), nullInt(u.MaxDocuments))
 	if err != nil {
 		var se *msqlite.Error
 		if errors.As(err, &se) && se.Code() == sqliteConstraintUnique {
 			return fmt.Errorf("create user: %w", domain.ErrNicknameTaken)
 		}
 		return fmt.Errorf("create user: %w", err)
+	}
+	return nil
+}
+
+// CreateWithInvite consumes a usable invite and inserts u in one transaction.
+func (r *UserRepo) CreateWithInvite(ctx context.Context, u domain.User, codeHash []byte, now time.Time) error {
+	tx, err := r.db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE invites SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+		toNanos(now), codeHash, toNanos(now))
+	if err != nil {
+		return fmt.Errorf("claim invite: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("claim invite: %w", err)
+	} else if n != 1 {
+		return domain.ErrInvalidInvite
+	}
+	if err := insertUser(ctx, tx, u); err != nil {
+		return err // the rollback leaves the invite unused
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE invites SET used_by = ? WHERE code_hash = ?`, u.ID, codeHash); err != nil {
+		return fmt.Errorf("mark invite: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
 	}
 	return nil
 }
@@ -44,20 +87,88 @@ func (r *UserRepo) GetByID(ctx context.Context, id string) (domain.User, error) 
 	return r.get(ctx, `WHERE id = ?`, id)
 }
 
+// List returns every user ordered by creation time, then id.
+func (r *UserRepo) List(ctx context.Context) ([]domain.User, error) {
+	rows, err := r.db.sql.QueryContext(ctx, `SELECT `+userColumns+` FROM users ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list users: %w", err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+	return out, nil
+}
+
+// SetMaxDocuments sets the user's document limit; nil resets it to the default.
+func (r *UserRepo) SetMaxDocuments(ctx context.Context, id string, maxDocuments *int) error {
+	return r.update(ctx, `UPDATE users SET max_documents = ? WHERE id = ?`, nullInt(maxDocuments), id)
+}
+
+// SetRole changes the user's role.
+func (r *UserRepo) SetRole(ctx context.Context, id string, role domain.Role) error {
+	if _, err := domain.ParseRole(string(role)); err != nil {
+		return err
+	}
+	return r.update(ctx, `UPDATE users SET role = ? WHERE id = ?`, string(role), id)
+}
+
+func (r *UserRepo) update(ctx context.Context, query string, value any, id string) error {
+	res, err := r.db.sql.ExecContext(ctx, query, value, id)
+	if err != nil {
+		return fmt.Errorf("update user: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update user: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("update user: %w", domain.ErrNotFound)
+	}
+	return nil
+}
+
 func (r *UserRepo) get(ctx context.Context, where string, arg any) (domain.User, error) {
-	var (
-		u  domain.User
-		ts int64
-	)
-	err := r.db.sql.QueryRowContext(ctx,
-		`SELECT id, nickname, password_hash, wrapped_key, created_at FROM users `+where, arg).
-		Scan(&u.ID, &u.Nickname, &u.PasswordHash, &u.WrappedKey, &ts)
+	u, err := scanUser(r.db.sql.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users `+where, arg))
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.User{}, fmt.Errorf("get user: %w", domain.ErrNotFound)
 	}
 	if err != nil {
 		return domain.User{}, fmt.Errorf("get user: %w", err)
 	}
-	u.CreatedAt = fromNanos(ts)
 	return u, nil
+}
+
+func scanUser(s scanner) (domain.User, error) {
+	var (
+		u    domain.User
+		ts   int64
+		role string
+		maxD sql.NullInt64
+	)
+	if err := s.Scan(&u.ID, &u.Nickname, &u.PasswordHash, &u.WrappedKey, &ts, &role, &maxD); err != nil {
+		return domain.User{}, err
+	}
+	u.CreatedAt = fromNanos(ts)
+	u.Role = domain.Role(role)
+	if maxD.Valid {
+		n := int(maxD.Int64)
+		u.MaxDocuments = &n
+	}
+	return u, nil
+}
+
+func nullInt(p *int) sql.NullInt64 {
+	if p == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: int64(*p), Valid: true}
 }

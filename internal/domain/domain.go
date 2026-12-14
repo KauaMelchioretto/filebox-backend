@@ -4,9 +4,12 @@ package domain
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -27,6 +30,8 @@ var (
 	ErrInsufficientStorage = errors.New("insufficient storage")
 	ErrQuotaExceeded       = errors.New("quota exceeded")
 	ErrTooManyUploads      = errors.New("too many concurrent uploads")
+	ErrForbidden           = errors.New("forbidden")
+	ErrInvalidInvite       = errors.New("invalid invite")
 	// ErrCorrupt means stored content failed authentication (tampering or bit rot).
 	ErrCorrupt = errors.New("stored content is corrupt")
 )
@@ -78,6 +83,91 @@ type User struct {
 	PasswordHash string
 	WrappedKey   []byte
 	CreatedAt    time.Time
+	Role         Role
+	MaxDocuments *int // nil = the configured default
+}
+
+// Role is what a user may do. The zero value behaves as RoleUser.
+type Role string
+
+const (
+	RoleUser  Role = "user"
+	RoleAdmin Role = "admin"
+)
+
+// ParseRole accepts "user" and "admin".
+func ParseRole(s string) (Role, error) {
+	switch Role(s) {
+	case RoleUser, RoleAdmin:
+		return Role(s), nil
+	}
+	return "", fmt.Errorf("%w: unknown role %q", ErrInvalidInput, s)
+}
+
+// OrUser returns r, or RoleUser when r is empty.
+func (r Role) OrUser() Role {
+	if r == "" {
+		return RoleUser
+	}
+	return r
+}
+
+// DocumentLimit returns how many documents u may keep: unlimited for admins, MaxDocuments
+// when set, def otherwise. A negative def means unlimited.
+func (u User) DocumentLimit(def int) (limit int, unlimited bool) {
+	switch {
+	case u.Role == RoleAdmin:
+		return 0, true
+	case u.MaxDocuments != nil:
+		return *u.MaxDocuments, false
+	case def < 0:
+		return 0, true
+	}
+	return def, false
+}
+
+// Invite authorises one registration. Only the SHA-256 of the code is stored.
+type Invite struct {
+	ID        string
+	CodeHash  []byte
+	CreatedBy string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	UsedBy    string    // "" while unused
+	UsedAt    time.Time // zero while unused
+	RevokedAt time.Time // zero while not revoked
+}
+
+// inviteEncoding is base32 (RFC 4648) without padding: 16 bytes give 26 characters.
+var inviteEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+const inviteCodeBytes = 16
+
+// NewInviteCode returns a random invite code for the user and the hash to store.
+func NewInviteCode() (code string, hash []byte) {
+	var b [inviteCodeBytes]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand never fails on supported platforms
+	}
+	code = inviteEncoding.EncodeToString(b[:])
+	return code, HashInviteCode(code)
+}
+
+// ParseInviteCode normalises code (trims spaces, upper-cases) and returns its hash.
+// A code that NewInviteCode cannot have produced returns ErrInvalidInvite.
+func ParseInviteCode(code string) ([]byte, error) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	b, err := inviteEncoding.DecodeString(code)
+	if err != nil || len(b) != inviteCodeBytes {
+		return nil, ErrInvalidInvite
+	}
+	return HashInviteCode(code), nil
+}
+
+// HashInviteCode returns the SHA-256 of an already normalised code.
+func HashInviteCode(code string) []byte {
+	sum := sha256.Sum256([]byte(code))
+	return sum[:]
 }
 
 // Document is what the repository stores. Name, MIME type and SHA-256 live only inside
@@ -123,6 +213,7 @@ type Usage struct {
 type Session struct {
 	UserID    string
 	Nickname  string
+	Role      Role
 	DEK       []byte
 	CreatedAt time.Time
 	ExpiresAt time.Time // absolute expiry

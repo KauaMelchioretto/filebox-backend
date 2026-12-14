@@ -25,6 +25,7 @@ type Deps struct {
 	Auth    *app.AuthService
 	Docs    *app.DocumentService
 	Uploads *app.UploadService
+	Admin   *app.AdminService
 	// Ready reports readiness (database reachable); nil means always ready.
 	Ready       func(ctx context.Context) error
 	CORSOrigins []string // allowed origins; "*" allows any
@@ -61,6 +62,12 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("GET /v1/documents/{id}/content", s.auth(s.content))
 	mux.HandleFunc("POST /v1/documents/{id}/download-ticket", s.auth(s.ticket))
 	mux.HandleFunc("GET /v1/downloads/{ticket}", s.downloadTicket)
+
+	mux.HandleFunc("POST /v1/admin/invites", s.auth(s.createInvite))
+	mux.HandleFunc("GET /v1/admin/invites", s.auth(s.listInvites))
+	mux.HandleFunc("DELETE /v1/admin/invites/{id}", s.auth(s.revokeInvite))
+	mux.HandleFunc("GET /v1/admin/users", s.auth(s.listUsers))
+	mux.HandleFunc("PATCH /v1/admin/users/{id}", s.auth(s.patchUser))
 
 	mux.HandleFunc("POST /v1/uploads", s.auth(s.createUpload))
 	mux.HandleFunc("GET /v1/uploads/{id}", s.auth(s.getUpload))
@@ -155,13 +162,19 @@ type credentials struct {
 	Password string `json:"password"`
 }
 
+type registerRequest struct {
+	Nickname   string `json:"nickname"`
+	Password   string `json:"password"`
+	InviteCode string `json:"invite_code"`
+}
+
 func (s *server) register(w http.ResponseWriter, r *http.Request) {
-	var c credentials
+	var c registerRequest
 	if err := decodeJSON(w, r, &c, false); err != nil {
 		s.fail(w, err)
 		return
 	}
-	u, err := s.Auth.Register(r.Context(), c.Nickname, c.Password)
+	u, err := s.Auth.Register(r.Context(), c.Nickname, c.Password, c.InviteCode)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -199,8 +212,18 @@ func (s *server) me(w http.ResponseWriter, r *http.Request, sess domain.Session)
 		s.fail(w, err)
 		return
 	}
+	limit, unlimited, err := s.Docs.DocumentLimit(r.Context(), sess)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var maxDocs *int
+	if !unlimited {
+		maxDocs = &limit
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": u.ID, "nickname": u.Nickname, "created_at": u.CreatedAt,
+		"role": u.Role.OrUser(), "max_documents": maxDocs,
 		"usage": map[string]int64{
 			"documents": us.Documents, "original_bytes": us.OriginalBytes,
 			"stored_bytes": us.StoredBytes, "quota_bytes": us.QuotaBytes,
@@ -513,6 +536,10 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		status, code = http.StatusUnauthorized, "invalid_credentials"
 	case errors.Is(err, domain.ErrUnauthorized):
 		status, code = http.StatusUnauthorized, "unauthorized"
+	case errors.Is(err, domain.ErrForbidden):
+		status, code = http.StatusForbidden, "forbidden"
+	case errors.Is(err, domain.ErrInvalidInvite):
+		status, code = http.StatusBadRequest, "invalid_invite"
 	case errors.Is(err, domain.ErrNotFound):
 		status, code = http.StatusNotFound, "not_found"
 	case errors.Is(err, domain.ErrNicknameTaken):

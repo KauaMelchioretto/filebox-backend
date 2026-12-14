@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/crypto"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/httpapi"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/memstore"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/ratelimit"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/sqlite"
 	"github.com/KauaMelchioretto/filebox-backend/internal/app"
 )
@@ -54,6 +56,45 @@ func envInt(name string, def int64) (int64, error) {
 		return 0, fmt.Errorf("%s: want a non-negative integer, got %q", name, v)
 	}
 	return n, nil
+}
+
+// rateLimitConfig reads the FILEBOX_RATE_LIMIT_* and FILEBOX_TRUSTED_PROXIES settings.
+func rateLimitConfig() (ratelimit.Config, error) {
+	rps, err := envInt("FILEBOX_RATE_LIMIT_RPS", 10)
+	if err != nil {
+		return ratelimit.Config{}, err
+	}
+	burst, err := envInt("FILEBOX_RATE_LIMIT_BURST", 40)
+	if err != nil {
+		return ratelimit.Config{}, err
+	}
+	authPerMin, err := envInt("FILEBOX_AUTH_RATE_LIMIT_PER_MIN", 10)
+	if err != nil {
+		return ratelimit.Config{}, err
+	}
+	authBurst, err := envInt("FILEBOX_AUTH_RATE_LIMIT_BURST", 5)
+	if err != nil {
+		return ratelimit.Config{}, err
+	}
+	var proxies []netip.Prefix
+	for _, p := range strings.Split(env("FILEBOX_TRUSTED_PROXIES", "127.0.0.1/32,::1/128"), ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			return ratelimit.Config{}, fmt.Errorf("FILEBOX_TRUSTED_PROXIES: %w", err)
+		}
+		proxies = append(proxies, prefix)
+	}
+	return ratelimit.Config{
+		Rate:           float64(rps),
+		Burst:          int(min(burst, 1<<31-1)),
+		AuthRate:       float64(authPerMin) / 60,
+		AuthBurst:      int(min(authBurst, 1<<31-1)),
+		TrustedProxies: proxies,
+		Now:            time.Now,
+	}, nil
 }
 
 func healthcheck() int {
@@ -95,6 +136,20 @@ func run(log *slog.Logger) error {
 		}
 	}
 
+	registration, err := app.ParseRegistrationMode(env("FILEBOX_REGISTRATION", string(app.RegistrationInvite)))
+	if err != nil {
+		return err
+	}
+	defaultMaxDocs, err := envInt("FILEBOX_DEFAULT_MAX_DOCUMENTS", 10)
+	if err != nil {
+		return err
+	}
+	rl, err := rateLimitConfig()
+	if err != nil {
+		return err
+	}
+	adminNick, adminPassword := os.Getenv("FILEBOX_ADMIN_NICKNAME"), os.Getenv("FILEBOX_ADMIN_PASSWORD")
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
@@ -120,13 +175,14 @@ func run(log *slog.Logger) error {
 	docsRepo := sqlite.NewDocumentRepo(db)
 
 	limits := app.Limits{
-		MaxUploadBytes:   maxUpload,
-		MinFreeBytes:     uint64(minFree),
-		ChunkSize:        8 << 20,
-		UploadTTL:        30 * time.Minute,
-		MaxUploadsUser:   2,
-		MaxUploadsGlobal: 4,
-		TicketTTL:        60 * time.Second,
+		MaxUploadBytes:      maxUpload,
+		MinFreeBytes:        uint64(minFree),
+		ChunkSize:           8 << 20,
+		UploadTTL:           30 * time.Minute,
+		MaxUploadsUser:      2,
+		MaxUploadsGlobal:    4,
+		TicketTTL:           60 * time.Second,
+		DefaultMaxDocuments: int(min(defaultMaxDocs, 1<<31-1)),
 	}
 	auth := &app.AuthService{
 		Users:    users,
@@ -135,6 +191,7 @@ func run(log *slog.Logger) error {
 		Sessions: sessions,
 		Clock:    clock,
 		Config: app.AuthConfig{
+			Registration:  registration,
 			SessionMaxAge: 24 * time.Hour,
 			MaxFailures:   5,
 			LockoutBase:   time.Minute,
@@ -149,15 +206,31 @@ func run(log *slog.Logger) error {
 		Tickets:    tickets,
 		Clock:      clock,
 		Limits:     limits,
+		Users:      users,
 	}
 	uploads := &app.UploadService{Documents: docs, Clock: clock, Limits: limits}
+	admin := &app.AdminService{Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock}
 
-	handler := httpapi.NewHandler(httpapi.Deps{
-		Auth: auth, Docs: docs, Uploads: uploads,
+	switch {
+	case adminNick != "" && adminPassword != "":
+		if err := auth.EnsureAdmin(ctx, adminNick, adminPassword); err != nil {
+			return fmt.Errorf("ensure admin %q: %w", adminNick, err)
+		}
+		log.Info("admin account ready", "nickname", adminNick)
+	case adminNick != "" || adminPassword != "":
+		log.Warn("set both FILEBOX_ADMIN_NICKNAME and FILEBOX_ADMIN_PASSWORD to bootstrap an admin")
+	}
+	if registration == app.RegistrationInvite && (adminNick == "" || adminPassword == "") {
+		log.Warn("registration is invite-only and no admin is configured: only an existing admin can create invites")
+	}
+
+	rateLimiter := ratelimit.New(rl)
+	handler := rateLimiter.Middleware(httpapi.NewHandler(httpapi.Deps{
+		Auth: auth, Docs: docs, Uploads: uploads, Admin: admin,
 		Ready:       docsRepo.Ping,
 		CORSOrigins: origins,
 		Logger:      log,
-	})
+	}))
 	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	go func() {
@@ -171,6 +244,7 @@ func run(log *slog.Logger) error {
 				sessions.Sweep()
 				tickets.Sweep()
 				uploads.Sweep()
+				rateLimiter.Sweep()
 			}
 		}
 	}()

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Filebox API
-  version: 0.1.0
+  version: 0.2.0
   summary: Encrypted, compressed personal document storage designed for low-end ARM boxes.
   description: |
     Filebox stores documents per user. Every document is compressed (zstd) and then
@@ -28,6 +28,8 @@ tags:
   - name: documents
   - name: uploads
   - name: downloads
+  - name: admin
+    description: Requires a token of a user with role `admin`; others get 403.
 security:
   - bearerAuth: []
 paths:
@@ -62,13 +64,16 @@ paths:
     post:
       tags: [auth]
       operationId: register
-      summary: Create a user with a nickname and a password
+      summary: Create a user with a nickname, a password and an invite code
+      description: |
+        With `FILEBOX_REGISTRATION=invite` (default) a valid, unused, unexpired invite code
+        issued by an admin is required; with `open` it is ignored.
       security: []
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/Credentials" }
+            schema: { $ref: "#/components/schemas/Registration" }
       responses:
         "201":
           description: User created.
@@ -360,6 +365,106 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/Problem" }
 
+  /v1/admin/invites:
+    post:
+      tags: [admin]
+      operationId: createInvite
+      summary: Issue a single-use invite code (shown only in this response)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expires_in_hours: { type: integer, minimum: 1, maximum: 720, default: 72 }
+      responses:
+        "201":
+          description: Invite created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InviteCreated" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+    get:
+      tags: [admin]
+      operationId: listInvites
+      summary: List invites (codes are never shown again)
+      responses:
+        "200":
+          description: Invites.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Invite" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+  /v1/admin/invites/{id}:
+    delete:
+      tags: [admin]
+      operationId: revokeInvite
+      summary: Revoke an invite
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users:
+    get:
+      tags: [admin]
+      operationId: listUsers
+      summary: List users with usage and quota
+      responses:
+        "200":
+          description: Users.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/AdminUser" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users/{id}:
+    patch:
+      tags: [admin]
+      operationId: updateUserQuota
+      summary: Set a user's document quota (null resets to the default)
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [max_documents]
+              additionalProperties: false
+              properties:
+                max_documents: { type: [integer, "null"], minimum: 0 }
+      responses:
+        "200":
+          description: Updated user.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -410,6 +515,45 @@ components:
       type: string
       enum: [identity, gzip, zstd]
       default: identity
+    Role:
+      type: string
+      enum: [user, admin]
+    Registration:
+      type: object
+      required: [nickname, password]
+      additionalProperties: false
+      properties:
+        nickname: { type: string, pattern: "^[A-Za-z0-9_.-]{3,32}$" }
+        password: { type: string, minLength: 8, maxLength: 128 }
+        invite_code: { type: string, description: Required when registration mode is invite. }
+    InviteCreated:
+      type: object
+      required: [id, code, expires_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        code: { type: string }
+        expires_at: { type: string, format: date-time }
+    Invite:
+      type: object
+      required: [id, created_at, expires_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        used_at: { type: [string, "null"], format: date-time }
+        used_by_nickname: { type: [string, "null"] }
+        revoked_at: { type: [string, "null"], format: date-time }
+    AdminUser:
+      type: object
+      required: [id, nickname, role, created_at, documents, stored_bytes, max_documents]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        nickname: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        created_at: { type: string, format: date-time }
+        documents: { type: integer }
+        stored_bytes: { type: integer }
+        max_documents: { type: [integer, "null"], description: null = default quota. }
     Health:
       type: object
       required: [status]
@@ -434,6 +578,7 @@ components:
       properties:
         id: { $ref: "#/components/schemas/Id" }
         nickname: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
         created_at: { type: string, format: date-time }
     Token:
       type: object
@@ -460,9 +605,10 @@ components:
       allOf:
         - $ref: "#/components/schemas/User"
         - type: object
-          required: [usage]
+          required: [usage, max_documents]
           properties:
             usage: { $ref: "#/components/schemas/Usage" }
+            max_documents: { type: [integer, "null"], description: "Effective document quota; null = unlimited." }
     Document:
       type: object
       required: [id, name, mime_type, size, stored_size, sha256, created_at]
@@ -526,6 +672,9 @@ components:
           enum:
             - invalid_request
             - unauthorized
+            - forbidden
+            - invalid_invite
+            - too_many_requests
             - nickname_taken
             - invalid_credentials
             - too_many_attempts

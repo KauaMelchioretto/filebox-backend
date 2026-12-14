@@ -85,9 +85,10 @@ func newServer(t *testing.T) *httptest.Server {
 	clock := app.SystemClock{}
 	params := crypto.Argon2Params{MemoryKiB: 64, Time: 1, Threads: 1}
 	docsRepo := sqlite.NewDocumentRepo(db)
-	limits := app.Limits{ChunkSize: 16, UploadTTL: time.Minute, TicketTTL: time.Minute}
+	limits := app.Limits{ChunkSize: 16, UploadTTL: time.Minute, TicketTTL: time.Minute, DefaultMaxDocuments: 10}
+	users := sqlite.NewUserRepo(db)
 	auth := &app.AuthService{
-		Users:    sqlite.NewUserRepo(db),
+		Users:    users,
 		Hasher:   crypto.NewPasswordHasher(params),
 		Keys:     crypto.NewKeyManager(params),
 		Sessions: memstore.NewSessionStore(clock, time.Hour),
@@ -97,10 +98,14 @@ func newServer(t *testing.T) *httptest.Server {
 	docs := &app.DocumentService{
 		Docs: docsRepo, Blobs: blobs, Sealer: crypto.NewSealer(),
 		Compressor: compress.New(compress.Options{}),
-		Tickets:    memstore.NewTicketStore(clock), Clock: clock, Limits: limits,
+		Tickets:    memstore.NewTicketStore(clock), Clock: clock, Limits: limits, Users: users,
+	}
+	if err := auth.EnsureAdmin(t.Context(), adminNick, adminPassword); err != nil {
+		t.Fatal(err)
 	}
 	h := httpapi.NewHandler(httpapi.Deps{
 		Auth: auth, Docs: docs,
+		Admin:   &app.AdminService{Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock},
 		Uploads: &app.UploadService{Documents: docs, Clock: clock, Limits: limits},
 		Ready:   docsRepo.Ping,
 	})
@@ -109,17 +114,40 @@ func newServer(t *testing.T) *httptest.Server {
 	return srv
 }
 
+const (
+	adminNick     = "root"
+	adminPassword = "admin password"
+)
+
+// signIn logs nick in with password.
+func (c client) signIn(nick, password string) string {
+	c.t.Helper()
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	c.json("POST", "/v1/auth/login", "", map[string]string{"nickname": nick, "password": password}, 200, &tok)
+	return tok.AccessToken
+}
+
+// invite creates an invite as the admin and returns its code.
+func (c client) invite(admin string) (id, code string) {
+	c.t.Helper()
+	var inv struct {
+		ID   string `json:"id"`
+		Code string `json:"code"`
+	}
+	c.json("POST", "/v1/admin/invites", admin, map[string]int{"expires_in_hours": 1}, 201, &inv)
+	return inv.ID, inv.Code
+}
+
 func TestSmoke(t *testing.T) {
 	c := client{t: t, base: newServer(t).URL}
+	admin := c.signIn(adminNick, adminPassword)
 
 	login := func(nick string) string {
-		creds := map[string]string{"nickname": nick, "password": "correct horse"}
-		c.json("POST", "/v1/auth/register", "", creds, 201, nil)
-		var tok struct {
-			AccessToken string `json:"access_token"`
-		}
-		c.json("POST", "/v1/auth/login", "", creds, 200, &tok)
-		return tok.AccessToken
+		_, code := c.invite(admin)
+		c.json("POST", "/v1/auth/register", "", map[string]string{"nickname": nick, "password": "correct horse", "invite_code": code}, 201, nil)
+		return c.signIn(nick, "correct horse")
 	}
 	a, b := login("alice"), login("bob")
 

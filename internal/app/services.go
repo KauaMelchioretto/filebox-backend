@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"io"
 	"time"
 
@@ -20,14 +21,54 @@ type Limits struct {
 	MaxUploadsUser   int           // concurrent upload sessions per user; <= 0 = unlimited
 	MaxUploadsGlobal int           // concurrent upload sessions overall; <= 0 = unlimited
 	TicketTTL        time.Duration // download ticket lifetime; <= 0 means 1 min
+	// DefaultMaxDocuments is the document limit of a user without its own; 0 allows none,
+	// < 0 is unlimited. It is enforced only when DocumentService.Users is set.
+	DefaultMaxDocuments int
+}
+
+// RegistrationMode says who may register. The zero value behaves as RegistrationInvite.
+type RegistrationMode string
+
+const (
+	RegistrationInvite RegistrationMode = "invite" // a valid invite code is required
+	RegistrationOpen   RegistrationMode = "open"   // anyone may register
+)
+
+// ParseRegistrationMode accepts "invite" and "open".
+func ParseRegistrationMode(s string) (RegistrationMode, error) {
+	switch RegistrationMode(s) {
+	case RegistrationInvite, RegistrationOpen:
+		return RegistrationMode(s), nil
+	}
+	return "", fmt.Errorf("%w: registration mode %q, want invite or open", domain.ErrInvalidInput, s)
+}
+
+// InviteInfo is an invite as an admin lists it.
+type InviteInfo struct {
+	Invite         domain.Invite
+	UsedByNickname string // "" while unused
+}
+
+// CreatedInvite is a new invite with its code, which is never retrievable again.
+type CreatedInvite struct {
+	Invite domain.Invite
+	Code   string
+}
+
+// UserSummary is a user with its usage as an admin lists it.
+type UserSummary struct {
+	User        domain.User
+	Documents   int64
+	StoredBytes int64
 }
 
 // AuthConfig configures authentication.
 type AuthConfig struct {
-	SessionMaxAge time.Duration // absolute token lifetime
-	MaxFailures   int           // failed logins per nickname before lock-out; <= 0 disables lock-out
-	LockoutBase   time.Duration // first lock-out; doubles per further failure, capped at LockoutMax
-	LockoutMax    time.Duration // 0 = no cap
+	Registration  RegistrationMode // "" = RegistrationInvite
+	SessionMaxAge time.Duration    // absolute token lifetime
+	MaxFailures   int              // failed logins per nickname before lock-out; <= 0 disables lock-out
+	LockoutBase   time.Duration    // first lock-out; doubles per further failure, capped at LockoutMax
+	LockoutMax    time.Duration    // 0 = no cap
 }
 
 // LoginResult is what a successful login returns.

@@ -66,12 +66,16 @@ type uploadSession struct {
 }
 
 // Create starts an upload session. Errors: ErrInvalidInput, ErrUnsupportedEncoding,
-// ErrPayloadTooLarge (declared size), ErrTooManyUploads, ErrInsufficientStorage.
+// ErrPayloadTooLarge (declared size), ErrTooManyUploads, ErrInsufficientStorage,
+// ErrQuotaExceeded (document limit reached; checked again when the pipeline starts).
 // A quota that is already exhausted fails the pipeline at once, so the first PutChunk or
 // Complete returns ErrQuotaExceeded.
 func (s *UploadService) Create(ctx context.Context, sess domain.Session, in UploadInput) (UploadState, error) {
 	in, err := s.Documents.prepare(in)
 	if err != nil {
+		return UploadState{}, err
+	}
+	if err := s.Documents.checkDocumentLimit(ctx, sess); err != nil {
 		return UploadState{}, err
 	}
 	if err := s.Documents.checkFree(0); err != nil {

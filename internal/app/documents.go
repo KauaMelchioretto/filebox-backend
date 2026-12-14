@@ -44,6 +44,40 @@ type DocumentService struct {
 	Tickets    TicketStore
 	Clock      Clock
 	Limits     Limits
+	// Users, when set, enables the per-user document limit: the user row is read on every
+	// upload, so a limit changed by an admin applies at once. Nil disables the limit.
+	Users UserRepository
+}
+
+// DocumentLimit returns the session user's current document limit (see domain.User.DocumentLimit).
+func (s *DocumentService) DocumentLimit(ctx context.Context, sess domain.Session) (limit int, unlimited bool, err error) {
+	if s.Users == nil {
+		return 0, true, nil
+	}
+	u, err := s.Users.GetByID(ctx, sess.UserID)
+	if err != nil {
+		return 0, false, fmt.Errorf("look up user: %w", err)
+	}
+	limit, unlimited = u.DocumentLimit(s.Limits.DefaultMaxDocuments)
+	return limit, unlimited, nil
+}
+
+// checkDocumentLimit returns domain.ErrQuotaExceeded when the user already keeps as many
+// documents as its limit allows. Concurrent uploads may overshoot the limit by the number
+// of uploads in flight (at most Limits.MaxUploadsUser plus single-shot requests).
+func (s *DocumentService) checkDocumentLimit(ctx context.Context, sess domain.Session) error {
+	limit, unlimited, err := s.DocumentLimit(ctx, sess)
+	if err != nil || unlimited {
+		return err
+	}
+	u, err := s.Docs.Usage(ctx, sess.UserID)
+	if err != nil {
+		return fmt.Errorf("read usage: %w", err)
+	}
+	if u.Documents >= int64(limit) {
+		return fmt.Errorf("%w: %d of %d documents stored", domain.ErrQuotaExceeded, u.Documents, limit)
+	}
+	return nil
 }
 
 // Upload stores body as a new document owned by the session's user.
@@ -96,6 +130,9 @@ func (s *DocumentService) prepare(in UploadInput) (UploadInput, error) {
 func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in UploadInput, body io.Reader, expectSHA func() string) (domain.DocumentView, error) {
 	in, err := s.prepare(in)
 	if err != nil {
+		return domain.DocumentView{}, err
+	}
+	if err := s.checkDocumentLimit(ctx, sess); err != nil {
 		return domain.DocumentView{}, err
 	}
 	used, err := s.checkQuota(ctx, sess.UserID)

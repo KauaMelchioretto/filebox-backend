@@ -47,11 +47,70 @@ type loginFailures struct {
 }
 
 // Register validates the credentials, hashes the password, creates and wraps a new DEK and
-// stores the user. Errors: domain.ErrInvalidInput, domain.ErrNicknameTaken.
-func (s *AuthService) Register(ctx context.Context, nickname, password string) (domain.User, error) {
+// stores the user with role user. In RegistrationInvite mode (the default) inviteCode must be
+// a valid, unused, unrevoked and unexpired invite, consumed atomically with the insert; in
+// RegistrationOpen mode inviteCode is ignored.
+// Errors: domain.ErrInvalidInput, domain.ErrInvalidInvite, domain.ErrNicknameTaken.
+func (s *AuthService) Register(ctx context.Context, nickname, password, inviteCode string) (domain.User, error) {
 	if err := domain.ValidateCredentials(nickname, password); err != nil {
 		return domain.User{}, err
 	}
+	var codeHash []byte
+	invite := s.Config.Registration != RegistrationOpen
+	if invite {
+		h, err := domain.ParseInviteCode(inviteCode)
+		if err != nil {
+			return domain.User{}, err
+		}
+		codeHash = h
+	}
+	u, err := s.newUser(ctx, nickname, password, domain.RoleUser)
+	if err != nil {
+		return domain.User{}, err
+	}
+	if invite {
+		err = s.Users.CreateWithInvite(ctx, u, codeHash, u.CreatedAt)
+	} else {
+		err = s.Users.Create(ctx, u)
+	}
+	if err != nil {
+		return domain.User{}, fmt.Errorf("create user: %w", err)
+	}
+	return u, nil
+}
+
+// EnsureAdmin makes sure nickname exists with role admin. A missing user is created with
+// password; an existing user is promoted and keeps its password (password is then unused).
+// It is idempotent and never logs or returns the password.
+func (s *AuthService) EnsureAdmin(ctx context.Context, nickname, password string) error {
+	if err := domain.ValidateCredentials(nickname, password); err != nil {
+		return err
+	}
+	existing, err := s.Users.GetByNickname(ctx, nickname)
+	switch {
+	case err == nil:
+		if existing.Role == domain.RoleAdmin {
+			return nil
+		}
+		if err := s.Users.SetRole(ctx, existing.ID, domain.RoleAdmin); err != nil {
+			return fmt.Errorf("promote admin: %w", err)
+		}
+		return nil
+	case !errors.Is(err, domain.ErrNotFound):
+		return fmt.Errorf("look up admin: %w", err)
+	}
+	u, err := s.newUser(ctx, nickname, password, domain.RoleAdmin)
+	if err != nil {
+		return err
+	}
+	if err := s.Users.Create(ctx, u); err != nil {
+		return fmt.Errorf("create admin: %w", err)
+	}
+	return nil
+}
+
+// newUser hashes the password and creates and wraps a new DEK; it does not store the user.
+func (s *AuthService) newUser(ctx context.Context, nickname, password string, role domain.Role) (domain.User, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.User{}, err
 	}
@@ -69,12 +128,10 @@ func (s *AuthService) Register(ctx context.Context, nickname, password string) (
 		Nickname:     nickname,
 		PasswordHash: hash,
 		CreatedAt:    clockNow(s.Clock),
+		Role:         role,
 	}
 	if u.WrappedKey, err = s.Keys.Wrap(password, u.ID, dek); err != nil {
 		return domain.User{}, fmt.Errorf("wrap data key: %w", err)
-	}
-	if err := s.Users.Create(ctx, u); err != nil {
-		return domain.User{}, fmt.Errorf("create user: %w", err)
 	}
 	return u, nil
 }
@@ -122,6 +179,7 @@ func (s *AuthService) Login(ctx context.Context, nickname, password string) (Log
 	sess := domain.Session{
 		UserID:    u.ID,
 		Nickname:  u.Nickname,
+		Role:      u.Role.OrUser(),
 		DEK:       dek,
 		CreatedAt: created,
 		ExpiresAt: created.Add(s.Config.SessionMaxAge),
