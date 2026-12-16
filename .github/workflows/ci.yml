@@ -13,36 +13,56 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Um job por verificação: cada um vira um check próprio no PR e todos rodam em paralelo.
 jobs:
-  test:
-    name: Lint, vet and test
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-
       - name: gofmt
         run: |
           unformatted=$(gofmt -l cmd internal)
           if [ -n "$unformatted" ]; then
             echo "Arquivos sem gofmt:"; echo "$unformatted"; exit 1
           fi
-
       - name: go vet
         run: go vet ./...
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
       - name: go test (race + coverage)
         run: go test -race -count=1 -coverprofile=coverage.out ./...
-
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -1
 
-      - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+  vulncheck:
+    name: Vulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
       - name: Cross-compile linux/arm64
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/filebox ./cmd/filebox
 
