@@ -8,3 +8,7 @@ coverage.*
 .idea/
 .vscode/
 .alethe/
+# Skills de agente — conteúdo vendorizado, reproduzível via skills-lock.json
+/.agents/
+/agent/
+/.claude/
