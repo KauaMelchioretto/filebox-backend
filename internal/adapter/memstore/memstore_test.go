@@ -236,8 +236,60 @@ func TestSessionDeleteWipesDEK(t *testing.T) {
 	tok, _ := st.Create(domain.Session{DEK: dek, ExpiresAt: c.Now().Add(time.Hour)})
 	got, _ := st.Get(tok)
 	st.Delete(tok)
-	if !allZero(dek) || !allZero(got.DEK) {
+	if !allZero(dek) {
 		t.Fatal("DEK must be zeroed on Delete")
+	}
+	// Regression: Get used to return the stored slice, so revoking a session zeroed the
+	// DEK of requests still running with it (a data race that could seal data with a zero key).
+	if !bytes.Equal(got.DEK, []byte{5, 5, 5, 5}) {
+		t.Fatal("a DEK returned by Get must survive revocation of the session")
+	}
+}
+
+func TestSessionGetReturnsIndependentDEK(t *testing.T) {
+	t.Parallel()
+	revocations := []struct {
+		name   string
+		revoke func(st *SessionStore, tok string)
+	}{
+		{"delete", func(st *SessionStore, tok string) { st.Delete(tok) }},
+		{"delete user", func(st *SessionStore, _ string) { st.DeleteUser("u", "") }},
+	}
+	for _, tc := range revocations {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newClock()
+			st := NewSessionStore(c, time.Hour)
+			want := bytes.Repeat([]byte{3}, 32)
+			tok, err := st.Create(domain.Session{UserID: "u", DEK: bytes.Clone(want), ExpiresAt: c.Now().Add(time.Hour)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.Get(tok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(got.DEK) // a caller wiping its copy must not affect the store
+			again, err := st.Get(tok)
+			if err != nil || !bytes.Equal(again.DEK, want) {
+				t.Fatalf("stored DEK changed by the caller's copy: %v, %v", again.DEK, err)
+			}
+
+			// Revoking while a "request" still reads its copy: no data race, copy intact.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.revoke(st, tok)
+			}()
+			sum := 0
+			for _, b := range again.DEK {
+				sum += int(b)
+			}
+			<-done
+			if sum != 3*32 || !bytes.Equal(again.DEK, want) {
+				t.Fatal("revocation wiped a DEK handed out by Get")
+			}
+		})
 	}
 }
 

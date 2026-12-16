@@ -195,6 +195,7 @@ func (f *fakeSessions) Get(token string) (domain.Session, error) {
 	if !ok {
 		return domain.Session{}, domain.ErrUnauthorized
 	}
+	s.DEK = bytes.Clone(s.DEK) // SessionStore.Get hands out a copy
 	return s, nil
 }
 

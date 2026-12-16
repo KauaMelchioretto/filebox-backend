@@ -376,6 +376,7 @@ func (s *AuthService) Login(ctx context.Context, nickname, password string) (Log
 	}
 	token, err := s.Sessions.Create(sess)
 	if err != nil {
+		clear(dek) // the store did not take ownership
 		return LoginResult{}, fmt.Errorf("create session: %w", err)
 	}
 	return LoginResult{Token: token, ExpiresAt: sess.ExpiresAt}, nil
@@ -468,7 +469,7 @@ func (s *AuthService) lockout(extra int) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	for i := 0; i < extra; i++ {
+	for range extra {
 		if limit > 0 && d >= limit {
 			break
 		}

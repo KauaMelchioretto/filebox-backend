@@ -55,14 +55,15 @@ func (e *OutOfOrderError) Unwrap() error { return ErrOutOfOrder }
 // Encoding is how a client's upload bytes are compressed on the wire.
 type Encoding string
 
+// The supported upload encodings.
 const (
 	EncodingIdentity Encoding = "identity"
 	EncodingGzip     Encoding = "gzip"
 	EncodingZstd     Encoding = "zstd"
 )
 
-// ParseEncoding accepts "", "identity", "gzip" and "zstd" (case-sensitive per RFC 9110 tokens
-// are case-insensitive, so callers should lower-case first).
+// ParseEncoding accepts "" (as identity), "identity", "gzip" and "zstd". It is case-sensitive,
+// while RFC 9110 content codings are case-insensitive, so callers lower-case first.
 func ParseEncoding(s string) (Encoding, error) {
 	switch s {
 	case "", string(EncodingIdentity):
@@ -153,6 +154,7 @@ func formatRecoveryKey(s string) string {
 // Role is what a user may do. The zero value behaves as RoleUser.
 type Role string
 
+// The roles a user can have.
 const (
 	RoleUser  Role = "user"
 	RoleAdmin Role = "admin"

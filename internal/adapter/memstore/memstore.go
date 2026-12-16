@@ -3,6 +3,7 @@
 package memstore
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -71,8 +72,12 @@ func (e *sessionEntry) dead(now time.Time, idle time.Duration) bool {
 	return now.After(e.s.ExpiresAt) || now.Sub(e.lastSeen) > idle
 }
 
-// Get returns the session for token and refreshes its idle timer. Unknown, absolutely
-// expired and idle-expired tokens return domain.ErrUnauthorized.
+// Get returns a copy of the session for token and refreshes its idle timer. Unknown,
+// absolutely expired and idle-expired tokens return domain.ErrUnauthorized.
+//
+// The returned DEK is a copy owned by the caller: revoking the session (Delete, DeleteUser,
+// Sweep) wipes only the store's DEK, never one that a request is still using, and the
+// caller should wipe its copy when done.
 func (st *SessionStore) Get(token string) (domain.Session, error) {
 	k := hashToken(token)
 	st.mu.Lock()
@@ -88,7 +93,9 @@ func (st *SessionStore) Get(token string) (domain.Session, error) {
 		return domain.Session{}, fmt.Errorf("session expired: %w", domain.ErrUnauthorized)
 	}
 	e.lastSeen = now
-	return e.s, nil
+	s := e.s
+	s.DEK = bytes.Clone(e.s.DEK)
+	return s, nil
 }
 
 // Delete revokes the token and wipes the session's DEK. Unknown tokens are ignored.

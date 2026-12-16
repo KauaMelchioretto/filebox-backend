@@ -25,6 +25,8 @@ type Store struct {
 	root     string
 	tmpDir   string
 	blobsDir string
+	// syncDirFn replaces syncDir when set; tests use it to inject failures.
+	syncDirFn func(dir string) error
 }
 
 // New creates root/tmp and root/blobs (if needed) and returns a Store.
@@ -191,11 +193,26 @@ func (w *writer) Commit() error {
 		w.st = aborted
 		return fmt.Errorf("blobstore: publish blob: %w", err)
 	}
-	w.st = committed
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("blobstore: sync dir: %w", err)
+	if err := w.store.syncDirectory(dir); err != nil {
+		// A failed Commit must leave nothing visible (app.BlobWriter): the caller treats
+		// the blob as never written, so a published one would be orphaned on disk.
+		err = fmt.Errorf("blobstore: sync dir: %w", err)
+		if rerr := os.Remove(final); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("blobstore: unpublish blob: %w", rerr))
+		}
+		w.st = aborted
+		return err
 	}
+	w.st = committed
 	return nil
+}
+
+// syncDirectory fsyncs dir with syncDirFn when set (tests), syncDir otherwise.
+func (s *Store) syncDirectory(dir string) error {
+	if s.syncDirFn != nil {
+		return s.syncDirFn(dir)
+	}
+	return syncDir(dir)
 }
 
 // discard closes and removes the part file after a failed commit step.

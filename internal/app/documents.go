@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -296,15 +297,23 @@ func (s *DocumentService) storeRecompressed(body *bodyReader, enc domain.Encodin
 // storeZstd handles zstd bodies: the client's bytes are written to dst as is while a second
 // goroutine decodes the same bytes, fed through an io.Pipe, to meter and validate them.
 // Every body read happens on the calling goroutine, so a failure on either side stops both.
+//
+// The stored bytes are bounded too (zstdWireLimit of meter.limit): metering only the decoded
+// bytes would let skippable frames, which decode to nothing, store any amount of data.
 func (s *DocumentService) storeZstd(body *bodyReader, dst io.Writer, meter *originalMeter) error {
 	pr, pw := io.Pipe()
 	decoded := make(chan error, 1)
 	go func() { decoded <- s.verifyZstd(pr, meter) }()
 
+	wireLimit := zstdWireLimit(meter.limit)
 	var mainErr error
 	buf := make([]byte, copyBufferSize)
 	for {
 		n, rerr := body.Read(buf)
+		if wireLimit > 0 && body.n > wireLimit {
+			mainErr = fmt.Errorf("%w: zstd stream larger than %d bytes", domain.ErrPayloadTooLarge, wireLimit)
+			break
+		}
 		if n > 0 {
 			if _, err := dst.Write(buf[:n]); err != nil {
 				mainErr = err
@@ -332,6 +341,23 @@ func (s *DocumentService) storeZstd(body *bodyReader, dst io.Writer, meter *orig
 		return mainErr
 	}
 	return decErr
+}
+
+// zstdWireSlack covers frame headers, checksums and small skippable frames on top of zstd's
+// worst-case block expansion.
+const zstdWireSlack = 1 << 20
+
+// zstdWireLimit returns how many bytes a zstd stream whose content is at most limit bytes
+// may take on the wire: limit + limit/256 (zstd's worst-case expansion, ZSTD_compressBound)
+// + zstdWireSlack, saturating at math.MaxInt64. limit <= 0 (unlimited) returns 0.
+func zstdWireLimit(limit int64) int64 {
+	switch {
+	case limit <= 0:
+		return 0
+	case limit > (math.MaxInt64-zstdWireSlack)/2:
+		return math.MaxInt64
+	}
+	return limit + limit>>8 + zstdWireSlack
 }
 
 // verifyZstd decodes src into meter, then requires src to be fully consumed. It closes src
@@ -455,6 +481,7 @@ func (s *DocumentService) CreateTicket(ctx context.Context, sess domain.Session,
 	}
 	ticket, err := s.Tickets.Create(t)
 	if err != nil {
+		clear(t.DEK) // the store did not take ownership of the copy
 		return "", time.Time{}, fmt.Errorf("create ticket: %w", err)
 	}
 	return ticket, t.ExpiresAt, nil
@@ -466,6 +493,9 @@ func (s *DocumentService) OpenTicket(ctx context.Context, ticket string, acceptZ
 	if err != nil {
 		return Content{}, fmt.Errorf("redeem ticket: %w", err)
 	}
+	// The ticket's DEK copy is ours now; open derives every key it needs before returning
+	// (Sealer.OpenReader does not retain the DEK), so it can be wiped right after.
+	defer clear(t.DEK)
 	if !clockNow(s.Clock).Before(t.ExpiresAt) {
 		return Content{}, fmt.Errorf("%w: ticket expired", domain.ErrNotFound)
 	}

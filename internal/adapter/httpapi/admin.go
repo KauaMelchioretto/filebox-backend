@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
@@ -12,6 +13,19 @@ import (
 )
 
 const defaultInviteHours = 72
+
+// hoursToDuration converts hours to a duration, saturating instead of overflowing, so that
+// the use case's range check rejects huge values instead of seeing them wrap around.
+func hoursToDuration(hours int) time.Duration {
+	const maxHours = math.MaxInt64 / int64(time.Hour)
+	switch h := int64(hours); {
+	case h > maxHours:
+		return math.MaxInt64
+	case h < -maxHours:
+		return math.MinInt64
+	}
+	return time.Duration(hours) * time.Hour
+}
 
 func optTime(t time.Time) *time.Time {
 	if t.IsZero() {
@@ -39,7 +53,7 @@ func (s *server) createInvite(w http.ResponseWriter, r *http.Request, sess domai
 	if req.ExpiresInHours != nil {
 		hours = *req.ExpiresInHours
 	}
-	ci, err := s.Admin.CreateInvite(r.Context(), sess, time.Duration(hours)*time.Hour)
+	ci, err := s.Admin.CreateInvite(r.Context(), sess, hoursToDuration(hours))
 	if err != nil {
 		s.fail(w, err)
 		return

@@ -253,6 +253,44 @@ func TestCommitFailureCleansUp(t *testing.T) {
 	}
 }
 
+// Regression: a directory fsync failure after the rename used to return an error while
+// leaving the blob published, so the caller (which then writes no document row) orphaned it.
+func TestCommitDirSyncFailureUnpublishes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, root := newStore(t)
+	errSync := errors.New("sync dir failed")
+	s.syncDirFn = func(string) error { return errSync }
+	id := domain.NewID()
+	w, err := s.Create(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Commit(); !errors.Is(err, errSync) {
+		t.Fatalf("Commit = %v, want %v", err, errSync)
+	}
+	if _, err := s.Open(ctx, id); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("blob visible after a failed commit: %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(root, "tmp", id+".part"),
+		filepath.Join(root, "blobs", id[0:2], id[2:4], id+".fbx"),
+	} {
+		if exists(p) {
+			t.Fatalf("%s left behind", p)
+		}
+	}
+	if err := w.Commit(); err == nil {
+		t.Fatal("commit after a failed commit must fail")
+	}
+	if err := w.Abort(); err != nil {
+		t.Fatalf("abort after a failed commit: %v", err)
+	}
+}
+
 func TestCommitSyncFailure(t *testing.T) {
 	ctx := context.Background()
 	s, root := newStore(t)

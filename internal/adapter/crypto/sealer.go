@@ -175,6 +175,7 @@ func docAEAD(dek []byte, docID string) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("crypto: derive document key: %w", err)
 	}
+	defer clear(key) // the cipher keeps its own expanded copy
 	aead, err := newGCM(key)
 	if err != nil {
 		return nil, fmt.Errorf("crypto: document key: %w", err)

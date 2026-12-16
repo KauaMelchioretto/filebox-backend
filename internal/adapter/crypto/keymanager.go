@@ -104,6 +104,7 @@ func (m *KeyManager) Unwrap(password, userID string, wrapped []byte) ([]byte, er
 // kek derives the key-encryption key and returns AES-256-GCM under it.
 func (m *KeyManager) kek(password string, salt []byte) (cipher.AEAD, error) {
 	key := m.limiter.derive([]byte(password), salt, m.params, dataKeyLen)
+	defer clear(key) // the cipher keeps its own expanded copy
 	return newGCM(key)
 }
 

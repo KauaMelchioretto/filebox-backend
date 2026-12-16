@@ -143,6 +143,9 @@ func (s *server) auth(next authed) http.HandlerFunc {
 			s.fail(w, err)
 			return
 		}
+		// The session store hands out a copy of the DEK (app.SessionStore.Get); work that
+		// outlives the request (resumable uploads, tickets) keeps its own copy.
+		defer clear(sess.DEK)
 		next(w, r, sess)
 	}
 }

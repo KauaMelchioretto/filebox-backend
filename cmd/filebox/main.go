@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -56,6 +57,20 @@ func envInt(name string, def int64) (int64, error) {
 		return 0, fmt.Errorf("%s: want a non-negative integer, got %q", name, v)
 	}
 	return n, nil
+}
+
+// envUint32 is envInt limited to the uint32 range. A larger value is an error instead of
+// being truncated (FILEBOX_ARGON2_MEMORY_KIB=4294967296 used to wrap to 0, which Argon2Params
+// then raised to the 8 KiB minimum: a silently weak password hash).
+func envUint32(name string, def uint32) (uint32, error) {
+	n, err := envInt(name, int64(def))
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxUint32 {
+		return 0, fmt.Errorf("%s: want at most %d, got %d", name, uint64(math.MaxUint32), n)
+	}
+	return uint32(n), nil
 }
 
 // rateLimitConfig reads the FILEBOX_RATE_LIMIT_* and FILEBOX_TRUSTED_PROXIES settings.
@@ -125,7 +140,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	argonMem, err := envInt("FILEBOX_ARGON2_MEMORY_KIB", 65536)
+	argonMem, err := envUint32("FILEBOX_ARGON2_MEMORY_KIB", 65536)
 	if err != nil {
 		return err
 	}
@@ -169,7 +184,7 @@ func run(log *slog.Logger) error {
 	clock := app.SystemClock{}
 	sessions := memstore.NewSessionStore(clock, 2*time.Hour)
 	tickets := memstore.NewTicketStore(clock)
-	params := crypto.Argon2Params{MemoryKiB: uint32(argonMem), Time: 3, Threads: 2}
+	params := crypto.Argon2Params{MemoryKiB: argonMem, Time: 3, Threads: 2}
 	limiter := crypto.WithLimiter(crypto.NewLimiter(2))
 	users := sqlite.NewUserRepo(db)
 	docsRepo := sqlite.NewDocumentRepo(db)

@@ -120,6 +120,7 @@ func (s *UploadService) Create(ctx context.Context, sess domain.Session, in Uplo
 func (u *uploadSession) run(ctx context.Context, docs *DocumentService, sess domain.Session, in UploadInput, pr *io.PipeReader, expectSHA func() string) {
 	defer close(u.done)
 	defer u.cancel()
+	defer clear(sess.DEK) // the pipeline's own copy (see Create)
 	view, err := docs.upload(ctx, sess, in, pr, expectSHA)
 	if err != nil {
 		pr.CloseWithError(err) // unblocks a chunk being written

@@ -3,12 +3,13 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"embed"
 	"fmt"
 	"io/fs"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,8 +64,11 @@ type migration struct {
 	sql     string
 }
 
-func loadMigrations() ([]migration, error) {
-	entries, err := fs.ReadDir(migrationsFS, "migrations")
+// loadMigrations reads migrations/<version>_<name>.sql from fsys, ordered by version.
+// Two files with the same version (e.g. 0002_a.sql and 2_b.sql) are an error: both would
+// otherwise be applied, in an unspecified order, under one user_version.
+func loadMigrations(fsys fs.FS) ([]migration, error) {
+	entries, err := fs.ReadDir(fsys, "migrations")
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: read migrations: %w", err)
 	}
@@ -79,18 +83,23 @@ func loadMigrations() ([]migration, error) {
 		if err != nil || v <= 0 {
 			return nil, fmt.Errorf("sqlite: migration %q: invalid version", name)
 		}
-		b, err := migrationsFS.ReadFile("migrations/" + name)
+		b, err := fs.ReadFile(fsys, "migrations/"+name)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite: read migration %q: %w", name, err)
 		}
 		out = append(out, migration{version: v, sql: string(b)})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].version < out[j].version })
+	slices.SortFunc(out, func(a, b migration) int { return cmp.Compare(a.version, b.version) })
+	for i := 1; i < len(out); i++ {
+		if out[i].version == out[i-1].version {
+			return nil, fmt.Errorf("sqlite: duplicate migration version %d", out[i].version)
+		}
+	}
 	return out, nil
 }
 
 func (d *DB) migrate(ctx context.Context) error {
-	migs, err := loadMigrations()
+	migs, err := loadMigrations(migrationsFS)
 	if err != nil {
 		return err
 	}

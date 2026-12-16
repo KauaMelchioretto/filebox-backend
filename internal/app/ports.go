@@ -113,7 +113,8 @@ type Sealer interface {
 	// called to write the final frame; it does not close dst.
 	SealWriter(dst io.Writer, dek []byte, blobID string) (io.WriteCloser, error)
 	// OpenReader decrypts src. Reads fail with domain.ErrCorrupt on tampering, reordering
-	// or truncation.
+	// or truncation. It derives its key before returning and does not retain dek, so the
+	// caller may wipe dek while the reader is in use.
 	OpenReader(src io.Reader, dek []byte, blobID string) (io.Reader, error)
 	SealMeta(dek []byte, docID string, meta domain.DocumentMeta) ([]byte, error)
 	// OpenMeta returns domain.ErrCorrupt when the sealed bytes do not authenticate.
@@ -138,7 +139,9 @@ type SessionStore interface {
 	// Create stores s and returns a new random token (at least 32 bytes of entropy, base64url).
 	Create(s domain.Session) (string, error)
 	// Get returns domain.ErrUnauthorized for an unknown, revoked, idle-expired or expired token,
-	// and refreshes the idle timer otherwise.
+	// and refreshes the idle timer otherwise. The returned DEK must be a copy owned by the
+	// caller: revoking the session never wipes it under a running request, and the caller
+	// may wipe it when done.
 	Get(token string) (domain.Session, error)
 	Delete(token string)
 	// DeleteUser revokes every session of userID except the one of exceptToken ("" keeps
@@ -159,4 +162,5 @@ type Clock interface{ Now() time.Time }
 // SystemClock is the real clock.
 type SystemClock struct{}
 
+// Now returns time.Now().
 func (SystemClock) Now() time.Time { return time.Now() }
