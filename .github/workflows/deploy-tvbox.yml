@@ -20,11 +20,19 @@ jobs:
     runs-on: ubuntu-latest
     environment: tvbox
     env:
-      TVBOX_HOST: ${{ vars.TVBOX_HOST || 'tvbox-casa' }}
-      TVBOX_USER: ${{ vars.TVBOX_USER || 'compsteam' }}
+      # Defina TVBOX_HOST e TVBOX_USER como variáveis do environment 'tvbox'
+      # (Settings › Environments › tvbox › Variables). Mantidos fora do código
+      # porque este repositório é público. Ver README.md › CI/CD.
+      TVBOX_HOST: ${{ vars.TVBOX_HOST }}
+      TVBOX_USER: ${{ vars.TVBOX_USER }}
       TVBOX_DIR: ${{ vars.TVBOX_DIR || 'filebox' }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Check required variables
+        run: |
+          : "${TVBOX_HOST:?defina a variável TVBOX_HOST no environment 'tvbox'}"
+          : "${TVBOX_USER:?defina a variável TVBOX_USER no environment 'tvbox'}"
 
       - uses: actions/setup-go@v6
         with:
