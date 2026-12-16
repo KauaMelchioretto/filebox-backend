@@ -1,10 +1,15 @@
 name: Deploy tvbox
 
-# Implanta no tvbox pela tailnet a cada tag vX.Y.Z (ou manualmente).
-# Desligado até a variável de repositório TVBOX_DEPLOY = 'true'. Configuração em README.md › CI/CD.
+# Implanta no tvbox pela tailnet a cada push na main (ou seja, a cada PR mergeado) ou manualmente.
+# Merges que só mudam documentação não implantam.
+# Desligado até a variável de REPOSITÓRIO TVBOX_DEPLOY = 'true' (variável de environment não
+# vale no `if` do job). Configuração em README.md › CI/CD.
 on:
   push:
-    tags: ['v*.*.*']
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:

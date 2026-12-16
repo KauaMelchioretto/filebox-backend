@@ -157,22 +157,30 @@ sudo docker compose up -d
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push na `main`, PR | gofmt, `go vet`, `go test -race` com cobertura, govulncheck, build arm64, lint do OpenAPI |
 | [`release.yml`](.github/workflows/release.yml) | tag `vX.Y.Z` | binários linux arm64/amd64 + `SHA256SUMS` no GitHub Release; imagem `ghcr.io/kauamelchioretto/filebox-backend` (arm64/amd64) |
-| [`deploy-tvbox.yml`](.github/workflows/deploy-tvbox.yml) | tag `vX.Y.Z` ou manual | entra na tailnet, copia o binário para o tvbox, reconstrói a imagem e espera o `/readyz` |
+| [`deploy-tvbox.yml`](.github/workflows/deploy-tvbox.yml) | push na `main` (PR mergeado, exceto só docs) ou manual | entra na tailnet, copia o binário para o tvbox, reconstrói a imagem e espera o `/readyz` |
 
-Para lançar: `git tag v0.3.0 && git push origin v0.3.0`.
+Para publicar binários e imagem: `git tag v0.3.0 && git push origin v0.3.0`. O deploy no tvbox
+acontece sozinho a cada merge na `main`; merges seguidos são implantados um de cada vez, em ordem.
 
 O deploy fica **desligado** até você configurar (uma vez):
 
-1. **Tailscale:** crie um OAuth client (escopo `auth_keys`, tag `tag:ci`) e libere `tag:ci` → tvbox
-   na ACL. Secrets `TS_OAUTH_CLIENT_ID` e `TS_OAUTH_SECRET`.
-2. **SSH:** gere uma chave só para o CI (`ssh-keygen -t ed25519 -f filebox-ci`), adicione a pública
-   em `~/.ssh/authorized_keys` do tvbox. Secrets `TVBOX_SSH_KEY` (privada) e `TVBOX_KNOWN_HOSTS`
-   (saída de `ssh-keyscan tvbox-casa` rodado dentro da tailnet).
+1. **Tailscale:** crie um OAuth client (escopo `auth_keys`, tag `tag:ci`), declare `tag:ci` em
+   `tagOwners` e libere `tag:ci` → tvbox:22 na ACL. Secrets `TS_OAUTH_CLIENT_ID` e `TS_OAUTH_SECRET`.
+2. **SSH:** gere uma chave só para o CI (`ssh-keygen -t ed25519 -f filebox-ci`) e adicione a pública
+   em `~/.ssh/authorized_keys` **do usuário do deploy** (não do root). Secrets `TVBOX_SSH_KEY`
+   (privada) e `TVBOX_KNOWN_HOSTS` (saída de `ssh-keyscan -t ed25519 tvbox-casa`; o nome na linha
+   tem que ser igual ao `TVBOX_HOST`).
 3. **sudo sem senha só para o Docker** no tvbox (o deploy usa `sudo -n docker`):
-   `echo 'compsteam ALL=(root) NOPASSWD: /usr/bin/docker' | sudo tee /etc/sudoers.d/filebox-ci`
-   (avalie o risco: quem tiver essa chave SSH controla o Docker da box).
-4. Variável de repositório `TVBOX_DEPLOY=true` (opcionais: `TVBOX_HOST`, `TVBOX_USER`, `TVBOX_DIR`)
-   e um environment `tvbox` (pode exigir aprovação manual).
+   `echo 'compsteam ALL=(root) NOPASSWD: /usr/bin/docker' | sudo tee /etc/sudoers.d/zz-filebox-deploy`.
+   O prefixo `zz-` importa: o sudo aplica a **última** regra que casa, e `/etc/sudoers.d/wheel`
+   (que exige senha) viria depois de um nome como `filebox-ci`. Confira com `sudo -k; sudo -n docker ps`.
+   Avalie o risco: quem tiver essa chave SSH controla o Docker da box.
+4. **Variável de repositório** `TVBOX_DEPLOY=true` (Settings › Secrets and variables › Actions ›
+   Variables; no environment ela não vale para o `if` do job) e um environment `tvbox` com as
+   variáveis `TVBOX_HOST`, `TVBOX_USER` (opcional `TVBOX_DIR`). No environment, restrinja
+   *Deployment branches* à `main` e, se quiser aprovar cada deploy, ative *Required reviewers*.
+5. **Ruleset da `main`:** exija PR e os checks `lint`, `test`, `vulncheck`, `build` e `contract`,
+   para só implantar o que passou no CI.
 
 ## Testando a API
 
