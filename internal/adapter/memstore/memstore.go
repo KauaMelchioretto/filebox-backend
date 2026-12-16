@@ -102,6 +102,27 @@ func (st *SessionStore) Delete(token string) {
 	}
 }
 
+// DeleteUser revokes every session of userID except the one of exceptToken ("" keeps none),
+// wiping their DEKs, and returns how many it revoked.
+func (st *SessionStore) DeleteUser(userID, exceptToken string) int {
+	keep, hasKeep := key{}, exceptToken != ""
+	if hasKeep {
+		keep = hashToken(exceptToken)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := 0
+	for k, e := range st.m {
+		if e.s.UserID != userID || (hasKeep && k == keep) {
+			continue
+		}
+		zero(e.s.DEK)
+		delete(st.m, k)
+		n++
+	}
+	return n
+}
+
 // Sweep removes expired sessions, wiping their DEKs.
 func (st *SessionStore) Sweep() {
 	now := st.clock.Now()

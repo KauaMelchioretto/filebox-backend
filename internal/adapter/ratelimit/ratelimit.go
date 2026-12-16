@@ -1,8 +1,8 @@
 // Package ratelimit provides a per-client-IP token bucket HTTP middleware.
 //
 // Each client IP gets two independent buckets: one for normal routes and a
-// stricter one for the authentication routes (POST /v1/auth/login and
-// POST /v1/auth/register). IPv6 clients are grouped by /64 so a single host
+// stricter one for the authentication routes (POST /v1/auth/login,
+// POST /v1/auth/register and POST /v1/auth/recover). IPv6 clients are grouped by /64 so a single host
 // cannot dodge the limit by rotating addresses inside its prefix. The
 // X-Forwarded-For header is honoured only when the TCP peer is a configured
 // trusted proxy, otherwise it is ignored to prevent spoofing.
@@ -181,7 +181,11 @@ func isAuthRoute(r *http.Request) bool {
 	if r.Method != http.MethodPost {
 		return false
 	}
-	return r.URL.Path == "/v1/auth/login" || r.URL.Path == "/v1/auth/register"
+	switch r.URL.Path {
+	case "/v1/auth/login", "/v1/auth/register", "/v1/auth/recover":
+		return true
+	}
+	return false
 }
 
 func writeLimited(w http.ResponseWriter, wait time.Duration) {

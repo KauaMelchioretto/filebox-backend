@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Filebox API
-  version: 0.2.0
+  version: 0.3.0
   summary: Encrypted, compressed personal document storage designed for low-end ARM boxes.
   description: |
     Filebox stores documents per user. Every document is compressed (zstd) and then
@@ -76,12 +76,39 @@ paths:
             schema: { $ref: "#/components/schemas/Registration" }
       responses:
         "201":
-          description: User created.
+          description: |
+            User created. `recovery_key` is shown only in this response and is never stored;
+            it is the only way to regain access to the documents after a forgotten password.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/User" }
+              schema: { $ref: "#/components/schemas/RegisteredUser" }
         "400": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
+  /v1/auth/recover:
+    post:
+      tags: [auth]
+      operationId: recover
+      summary: Set a new password with the recovery key
+      description: |
+        Unwraps the data key with the recovery key, sets the new password, rotates the
+        recovery key (the old one stops working) and revokes every session of the user.
+        Documents are not re-encrypted and stay readable. A wrong nickname or key, or a user
+        without a recovery key, is 401 and counts towards the per-nickname lock-out.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecoverRequest" }
+      responses:
+        "200":
+          description: Password changed; the new recovery key is shown only here.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryKey" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
   /v1/auth/login:
     post:
       tags: [auth]
@@ -130,6 +157,47 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Me" }
         "401": { $ref: "#/components/responses/Problem" }
+  /v1/me/password:
+    post:
+      tags: [auth]
+      operationId: changePassword
+      summary: Change the password
+      description: |
+        Verifies the current password, re-wraps the data key with the new one and revokes
+        every other session of the user; the token used for this request stays valid.
+        A wrong current password is 401 and counts towards the per-nickname lock-out.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PasswordChange" }
+      responses:
+        "204": { description: Password changed. }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+  /v1/me/recovery-key:
+    post:
+      tags: [auth]
+      operationId: createRecoveryKey
+      summary: Create a new recovery key
+      description: |
+        Re-verifies the password and replaces the recovery key (for users created before
+        v0.3 or who lost theirs); any previous recovery key stops working.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PasswordConfirmation" }
+      responses:
+        "201":
+          description: The new recovery key, shown only here.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoveryKey" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
 
   /v1/documents:
     get:
@@ -503,7 +571,55 @@ components:
       content:
         application/octet-stream:
           schema: { type: string, format: binary }
+    TooManyAttempts:
+      description: Too many failed attempts for this nickname.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds until the next attempt is allowed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
   schemas:
+    RecoveryKeyValue:
+      type: string
+      description: |
+        32 random bytes, base32 (RFC 4648) without padding, upper case, in groups of 8
+        characters separated by '-'. Input is accepted in any case, with or without '-'.
+      examples: ["ABCDEFGH-ABCDEFGH-ABCDEFGH-ABCDEFGH-ABCDEFGH-ABCDEFGH-ABCD"]
+    RecoveryKey:
+      type: object
+      required: [recovery_key]
+      properties:
+        recovery_key: { $ref: "#/components/schemas/RecoveryKeyValue" }
+    RegisteredUser:
+      allOf:
+        - $ref: "#/components/schemas/User"
+        - type: object
+          required: [recovery_key]
+          properties:
+            recovery_key: { $ref: "#/components/schemas/RecoveryKeyValue" }
+    RecoverRequest:
+      type: object
+      required: [nickname, recovery_key, new_password]
+      additionalProperties: false
+      properties:
+        nickname: { type: string, pattern: "^[A-Za-z0-9_.-]{3,32}$" }
+        recovery_key: { $ref: "#/components/schemas/RecoveryKeyValue" }
+        new_password: { type: string, minLength: 8, maxLength: 128 }
+    PasswordChange:
+      type: object
+      required: [current_password, new_password]
+      additionalProperties: false
+      properties:
+        current_password: { type: string }
+        new_password: { type: string, minLength: 8, maxLength: 128 }
+    PasswordConfirmation:
+      type: object
+      required: [password]
+      additionalProperties: false
+      properties:
+        password: { type: string }
     Id:
       type: string
       format: uuid
@@ -620,6 +736,12 @@ components:
         stored_size: { type: integer, minimum: 0, description: Bytes used on disk after compression and encryption. }
         sha256: { $ref: "#/components/schemas/Sha256" }
         created_at: { type: string, format: date-time }
+        deduplicated:
+          type: boolean
+          description: |
+            True on an upload whose content the user already stored: no second blob was
+            written and the document shares the existing one (stored_size is then the shared
+            blob's size, counted once in usage). Always false outside upload responses.
     DocumentList:
       type: object
       required: [items]

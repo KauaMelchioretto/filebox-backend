@@ -53,7 +53,10 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /v1/auth/register", s.register)
 	mux.HandleFunc("POST /v1/auth/login", s.login)
 	mux.HandleFunc("POST /v1/auth/logout", s.auth(s.logout))
+	mux.HandleFunc("POST /v1/auth/recover", s.recoverAccount)
 	mux.HandleFunc("GET /v1/me", s.auth(s.me))
+	mux.HandleFunc("POST /v1/me/password", s.auth(s.changePassword))
+	mux.HandleFunc("POST /v1/me/recovery-key", s.auth(s.createRecoveryKey))
 
 	mux.HandleFunc("GET /v1/documents", s.auth(s.listDocs))
 	mux.HandleFunc("POST /v1/documents", s.auth(s.uploadDoc))
@@ -179,7 +182,66 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": u.ID, "nickname": u.Nickname, "created_at": u.CreatedAt})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": u.ID, "nickname": u.Nickname, "role": u.Role.OrUser(), "created_at": u.CreatedAt,
+		"recovery_key": u.RecoveryKey,
+	})
+}
+
+type recoverRequest struct {
+	Nickname    string `json:"nickname"`
+	RecoveryKey string `json:"recovery_key"`
+	NewPassword string `json:"new_password"`
+}
+
+func (s *server) recoverAccount(w http.ResponseWriter, r *http.Request) {
+	var c recoverRequest
+	if err := decodeJSON(w, r, &c, false); err != nil {
+		s.fail(w, err)
+		return
+	}
+	key, err := s.Auth.Recover(r.Context(), c.Nickname, c.RecoveryKey, c.NewPassword)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"recovery_key": key})
+}
+
+type passwordChange struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+func (s *server) changePassword(w http.ResponseWriter, r *http.Request, sess domain.Session) {
+	var c passwordChange
+	if err := decodeJSON(w, r, &c, false); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := s.Auth.ChangePassword(r.Context(), sess, bearer(r), c.CurrentPassword, c.NewPassword); err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type passwordConfirmation struct {
+	Password string `json:"password"`
+}
+
+func (s *server) createRecoveryKey(w http.ResponseWriter, r *http.Request, sess domain.Session) {
+	var c passwordConfirmation
+	if err := decodeJSON(w, r, &c, false); err != nil {
+		s.fail(w, err)
+		return
+	}
+	key, err := s.Auth.RegenerateRecoveryKey(r.Context(), sess, c.Password)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"recovery_key": key})
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
@@ -235,6 +297,7 @@ func docJSON(d domain.DocumentView) map[string]any {
 	return map[string]any{
 		"id": d.ID, "name": d.Name, "mime_type": d.MimeType, "size": d.Size,
 		"stored_size": d.StoredSize, "sha256": d.SHA256, "created_at": d.CreatedAt,
+		"deduplicated": d.Deduplicated,
 	}
 }
 

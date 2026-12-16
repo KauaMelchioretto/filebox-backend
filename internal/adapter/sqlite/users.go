@@ -14,7 +14,7 @@ import (
 // sqliteConstraintUnique is SQLITE_CONSTRAINT_UNIQUE.
 const sqliteConstraintUnique = 2067
 
-const userColumns = `id, nickname, password_hash, wrapped_key, created_at, role, max_documents`
+const userColumns = `id, nickname, password_hash, wrapped_key, created_at, role, max_documents, recovery_wrapped_key`
 
 // execer is what *sql.DB and *sql.Tx have in common for inserts.
 type execer interface {
@@ -34,9 +34,9 @@ func (r *UserRepo) Create(ctx context.Context, u domain.User) error {
 
 func insertUser(ctx context.Context, ex execer, u domain.User) error {
 	_, err := ex.ExecContext(ctx,
-		`INSERT INTO users (`+userColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO users (`+userColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.ID, u.Nickname, u.PasswordHash, u.WrappedKey, toNanos(u.CreatedAt),
-		string(u.Role.OrUser()), nullInt(u.MaxDocuments))
+		string(u.Role.OrUser()), nullInt(u.MaxDocuments), nullBytes(u.RecoveryWrappedKey))
 	if err != nil {
 		var se *msqlite.Error
 		if errors.As(err, &se) && se.Code() == sqliteConstraintUnique {
@@ -121,6 +121,35 @@ func (r *UserRepo) SetRole(ctx context.Context, id string, role domain.Role) err
 	return r.update(ctx, `UPDATE users SET role = ? WHERE id = ?`, string(role), id)
 }
 
+// UpdateCredentials replaces the user's credentials with to while they still equal from,
+// in one statement (atomic). No matching row returns domain.ErrInvalidCredentials.
+func (r *UserRepo) UpdateCredentials(ctx context.Context, id string, from, to domain.Credentials) error {
+	res, err := r.db.sql.ExecContext(ctx,
+		`UPDATE users SET password_hash = ?, wrapped_key = ?, recovery_wrapped_key = ?
+		 WHERE id = ? AND password_hash = ? AND wrapped_key = ? AND recovery_wrapped_key IS ?`,
+		to.PasswordHash, to.WrappedKey, nullBytes(to.RecoveryWrappedKey),
+		id, from.PasswordHash, from.WrappedKey, nullBytes(from.RecoveryWrappedKey))
+	if err != nil {
+		return fmt.Errorf("update credentials: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("update credentials: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("update credentials: %w", domain.ErrInvalidCredentials)
+	}
+	return nil
+}
+
+// nullBytes stores an empty slice as NULL.
+func nullBytes(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+
 func (r *UserRepo) update(ctx context.Context, query string, value any, id string) error {
 	res, err := r.db.sql.ExecContext(ctx, query, value, id)
 	if err != nil {
@@ -154,8 +183,11 @@ func scanUser(s scanner) (domain.User, error) {
 		role string
 		maxD sql.NullInt64
 	)
-	if err := s.Scan(&u.ID, &u.Nickname, &u.PasswordHash, &u.WrappedKey, &ts, &role, &maxD); err != nil {
+	if err := s.Scan(&u.ID, &u.Nickname, &u.PasswordHash, &u.WrappedKey, &ts, &role, &maxD, &u.RecoveryWrappedKey); err != nil {
 		return domain.User{}, err
+	}
+	if len(u.RecoveryWrappedKey) == 0 {
+		u.RecoveryWrappedKey = nil
 	}
 	u.CreatedAt = fromNanos(ts)
 	u.Role = domain.Role(role)

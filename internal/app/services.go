@@ -71,6 +71,12 @@ type AuthConfig struct {
 	LockoutMax    time.Duration    // 0 = no cap
 }
 
+// Registration is a new user with its recovery key, which is shown once and never stored.
+type Registration struct {
+	domain.User
+	RecoveryKey string
+}
+
 // LoginResult is what a successful login returns.
 type LoginResult struct {
 	Token     string

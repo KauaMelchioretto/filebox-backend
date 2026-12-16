@@ -23,6 +23,8 @@ própria do usuário, que é protegida pela senha dele.
 | Imagem Docker `scratch` (~12 MB) rodando no tvbox | ✅ |
 | Acesso externo via Tailscale Funnel | ✅ |
 | Testes automatizados (adapters, casos de uso e fluxo HTTP) | ✅ |
+| Troca de senha e chave de recuperação (documentos continuam legíveis) — v0.3 | ✅ |
+| Deduplicação por usuário (um blob por conteúdo idêntico) — v0.3 | ✅ |
 | Frontend, CI/CD | 🔜 ver [Roadmap](#roadmap) |
 
 ## Como funciona
@@ -65,6 +67,9 @@ de enviar; backups de banco ocupam ~2–7% do tamanho original.
 | GET | `/healthz`, `/readyz` | Saúde e prontidão |
 | POST | `/v1/auth/register` | Cria usuário `{nickname, password}` |
 | POST | `/v1/auth/login` | Retorna `access_token` (Bearer) |
+| POST | `/v1/auth/recover` | Nova senha com a chave de recuperação; devolve uma nova chave e revoga as sessões |
+| POST | `/v1/me/password` | Troca a senha (recifra só a chave do usuário); revoga as outras sessões |
+| POST | `/v1/me/recovery-key` | Gera nova chave de recuperação (confirma a senha) |
 | POST | `/v1/auth/logout` | Revoga o token |
 | GET | `/v1/me` | Usuário e uso de armazenamento |
 | GET / POST | `/v1/documents` | Lista / envia (corpo cru; `Content-Encoding` identity, gzip ou zstd) |
@@ -159,14 +164,14 @@ sudo docker run --rm -it -v /home/compsteam/filebox/data:/data alpine:3.20 \
 - [ ] **Controle de cadastro:** desligar registro aberto ou usar convites.
 
 **Segurança e dados**
-- [ ] Troca de senha (apenas recifra a chave do usuário) e chave de recuperação exibida no cadastro.
+- [x] Troca de senha (apenas recifra a chave do usuário) e chave de recuperação exibida no cadastro.
 - [ ] Limite de requisições por IP, além do bloqueio por apelido já existente.
 - [ ] Rotina de verificação periódica dos arquivos (detecta corrupção no eMMC pela autenticação do AES-GCM).
 - [ ] Backup externo cifrado (ex.: rclone para nuvem; os dados já saem cifrados).
 
 **Desempenho e armazenamento**
 - [ ] Cliente CLI que compacta com zstd antes de enviar (~10× mais rápido em arquivos grandes).
-- [ ] Deduplicação por usuário (mesmo arquivo guardado uma vez).
+- [x] Deduplicação por usuário (mesmo arquivo guardado uma vez).
 - [ ] Download retomável (`Range`).
 - [ ] Suporte a HD/SSD externo via USB para mais espaço e menos desgaste do eMMC.
 - [ ] Mais variáveis de configuração (níveis de zstd, TTLs, limites de upload) e métricas.

@@ -46,8 +46,8 @@ func TestMigrationsIdempotentOnReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	var v int
-	if err := db.sql.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 2 {
-		t.Fatalf("user_version = %d, err %v; want 2", v, err)
+	if err := db.sql.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 3 {
+		t.Fatalf("user_version = %d, err %v; want 3", v, err)
 	}
 	var fk int
 	if err := db.sql.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
@@ -200,7 +200,7 @@ func TestDocumentRepo(t *testing.T) {
 		if _, err := docs.Get(ctx, b.ID, d1.ID); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("Get other owner: %v", err)
 		}
-		if err := docs.Delete(ctx, b.ID, d1.ID); !errors.Is(err, domain.ErrNotFound) {
+		if _, err := docs.Delete(ctx, b.ID, d1.ID); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("Delete other owner: %v", err)
 		}
 		if _, err := docs.Get(ctx, a.ID, d1.ID); err != nil {
@@ -242,10 +242,10 @@ func TestDocumentRepo(t *testing.T) {
 	})
 
 	t.Run("delete", func(t *testing.T) {
-		if err := docs.Delete(ctx, a.ID, d1.ID); err != nil {
-			t.Fatal(err)
+		if orphan, err := docs.Delete(ctx, a.ID, d1.ID); err != nil || orphan != d1.ID {
+			t.Fatalf("orphan = %q, err = %v", orphan, err)
 		}
-		if err := docs.Delete(ctx, a.ID, d1.ID); !errors.Is(err, domain.ErrNotFound) {
+		if _, err := docs.Delete(ctx, a.ID, d1.ID); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("second delete: %v", err)
 		}
 		if _, err := docs.Get(ctx, a.ID, d1.ID); !errors.Is(err, domain.ErrNotFound) {
@@ -285,7 +285,7 @@ func TestClosedDBErrors(t *testing.T) {
 	if _, err := docs.List(ctx, "a"); err == nil {
 		t.Fatal("List: want error")
 	}
-	if err := docs.Delete(ctx, "a", "b"); err == nil || errors.Is(err, domain.ErrNotFound) {
+	if _, err := docs.Delete(ctx, "a", "b"); err == nil || errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, err := docs.Usage(ctx, "a"); err == nil {

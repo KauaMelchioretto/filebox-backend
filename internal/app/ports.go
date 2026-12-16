@@ -29,6 +29,11 @@ type UserRepository interface {
 	SetMaxDocuments(ctx context.Context, id string, maxDocuments *int) error
 	// SetRole changes the user's role; domain.ErrNotFound.
 	SetRole(ctx context.Context, id string, role domain.Role) error
+	// UpdateCredentials atomically replaces the user's password hash, wrapped key and
+	// recovery wrapped key with to, but only while they still equal from (compare-and-swap),
+	// so two concurrent changes or two uses of one recovery key cannot both succeed.
+	// A user that is missing or whose credentials changed returns domain.ErrInvalidCredentials.
+	UpdateCredentials(ctx context.Context, id string, from, to domain.Credentials) error
 }
 
 // InviteRepository persists registration invites.
@@ -43,12 +48,21 @@ type InviteRepository interface {
 // DocumentRepository persists document rows. Every read and delete is scoped by owner:
 // a document of another owner behaves exactly like a missing one (domain.ErrNotFound).
 type DocumentRepository interface {
+	// Create inserts d. When d.BlobID differs from d.ID, d shares the blob of another
+	// document of the same owner: the insert happens atomically only while such a document
+	// still exists, otherwise it returns domain.ErrNotFound.
 	Create(ctx context.Context, d domain.Document) error
 	Get(ctx context.Context, ownerID, id string) (domain.Document, error)
+	// FindByDedupKey returns one of the owner's documents with that dedup key; domain.ErrNotFound.
+	FindByDedupKey(ctx context.Context, ownerID string, dedupKey []byte) (domain.Document, error)
 	// List returns the owner's documents ordered by CreatedAt descending, then ID.
 	List(ctx context.Context, ownerID string) ([]domain.Document, error)
-	Delete(ctx context.Context, ownerID, id string) error
-	// Usage returns Documents, OriginalBytes and StoredBytes (QuotaBytes is left 0).
+	// Delete removes the owner's document in one transaction and returns the id of its blob
+	// when no other document references it any more (the caller deletes that blob), or ""
+	// when the blob is still shared. Errors: domain.ErrNotFound.
+	Delete(ctx context.Context, ownerID, id string) (orphanBlobID string, err error)
+	// Usage returns Documents, OriginalBytes and StoredBytes, counting each distinct blob
+	// once (QuotaBytes is left 0).
 	Usage(ctx context.Context, ownerID string) (domain.Usage, error)
 	// Ping checks the database is reachable (readiness).
 	Ping(ctx context.Context) error
@@ -90,18 +104,23 @@ type KeyManager interface {
 	Unwrap(password, userID string, wrapped []byte) ([]byte, error)
 }
 
-// Sealer encrypts a document's stored stream and metadata with a key derived from the
-// user's DEK and the document id, so blobs cannot be swapped between documents or users.
+// Sealer encrypts a blob with a key derived from the user's DEK and the blob id, and a
+// document's metadata with a key derived from the DEK and the document id, so blobs and
+// metadata cannot be swapped between documents or users. A blob's id is the id of the
+// document that wrote it (domain.Document.StorageID), shared by deduplicated documents.
 type Sealer interface {
 	// SealWriter encrypts everything written to the returned writer into dst. Close must be
 	// called to write the final frame; it does not close dst.
-	SealWriter(dst io.Writer, dek []byte, docID string) (io.WriteCloser, error)
+	SealWriter(dst io.Writer, dek []byte, blobID string) (io.WriteCloser, error)
 	// OpenReader decrypts src. Reads fail with domain.ErrCorrupt on tampering, reordering
 	// or truncation.
-	OpenReader(src io.Reader, dek []byte, docID string) (io.Reader, error)
+	OpenReader(src io.Reader, dek []byte, blobID string) (io.Reader, error)
 	SealMeta(dek []byte, docID string, meta domain.DocumentMeta) ([]byte, error)
 	// OpenMeta returns domain.ErrCorrupt when the sealed bytes do not authenticate.
 	OpenMeta(dek []byte, docID string, sealed []byte) (domain.DocumentMeta, error)
+	// DedupKey returns HMAC-SHA256(HKDF-SHA256(dek, info "filebox:dedup:v1"), contentSHA256):
+	// a per-user keyed fingerprint of content whose SHA-256 is contentSHA256.
+	DedupKey(dek, contentSHA256 []byte) ([]byte, error)
 }
 
 // Compressor produces and reads the zstd streams that are stored.
@@ -122,6 +141,9 @@ type SessionStore interface {
 	// and refreshes the idle timer otherwise.
 	Get(token string) (domain.Session, error)
 	Delete(token string)
+	// DeleteUser revokes every session of userID except the one of exceptToken ("" keeps
+	// none) and returns how many it revoked.
+	DeleteUser(userID, exceptToken string) int
 }
 
 // TicketStore keeps single-use download tickets.

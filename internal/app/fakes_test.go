@@ -204,6 +204,19 @@ func (f *fakeSessions) Delete(token string) {
 	delete(f.m, token)
 }
 
+func (f *fakeSessions) DeleteUser(userID, exceptToken string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for tok, s := range f.m {
+		if s.UserID == userID && tok != exceptToken {
+			delete(f.m, tok)
+			n++
+		}
+	}
+	return n
+}
+
 // fakeTickets is an in-memory TicketStore.
 type fakeTickets struct {
 	mu        sync.Mutex
@@ -256,8 +269,32 @@ func (f *fakeDocs) Create(_ context.Context, d domain.Document) error {
 	if f.createErr != nil {
 		return f.createErr
 	}
+	if blob := d.StorageID(); blob != d.ID && !f.referencedLocked(d.OwnerID, blob) {
+		return domain.ErrNotFound
+	}
 	f.m[d.ID] = d
 	return nil
+}
+
+// referencedLocked reports whether a document of owner uses blob. The caller holds f.mu.
+func (f *fakeDocs) referencedLocked(owner, blob string) bool {
+	for _, d := range f.m {
+		if (owner == "" || d.OwnerID == owner) && d.StorageID() == blob {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeDocs) FindByDedupKey(_ context.Context, ownerID string, key []byte) (domain.Document, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, d := range f.m {
+		if d.OwnerID == ownerID && len(key) > 0 && bytes.Equal(d.DedupKey, key) {
+			return d, nil
+		}
+	}
+	return domain.Document{}, domain.ErrNotFound
 }
 
 func (f *fakeDocs) Get(_ context.Context, ownerID, id string) (domain.Document, error) {
@@ -294,18 +331,21 @@ func (f *fakeDocs) List(_ context.Context, ownerID string) ([]domain.Document, e
 	return out, nil
 }
 
-func (f *fakeDocs) Delete(_ context.Context, ownerID, id string) error {
+func (f *fakeDocs) Delete(_ context.Context, ownerID, id string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.deleteErr != nil {
-		return f.deleteErr
+		return "", f.deleteErr
 	}
 	d, ok := f.m[id]
 	if !ok || d.OwnerID != ownerID {
-		return domain.ErrNotFound
+		return "", domain.ErrNotFound
 	}
 	delete(f.m, id)
-	return nil
+	if f.referencedLocked("", d.StorageID()) {
+		return "", nil
+	}
+	return d.StorageID(), nil
 }
 
 func (f *fakeDocs) Usage(_ context.Context, ownerID string) (domain.Usage, error) {
@@ -315,11 +355,15 @@ func (f *fakeDocs) Usage(_ context.Context, ownerID string) (domain.Usage, error
 		return domain.Usage{}, f.usageErr
 	}
 	var u domain.Usage
+	seen := map[string]bool{}
 	for _, d := range f.m {
 		if d.OwnerID == ownerID {
 			u.Documents++
 			u.OriginalBytes += d.Size
-			u.StoredBytes += d.StoredSize
+			if !seen[d.StorageID()] {
+				seen[d.StorageID()] = true
+				u.StoredBytes += d.StoredSize
+			}
 		}
 	}
 	return u, nil
@@ -587,6 +631,15 @@ func (f *fakeSealer) SealMeta(dek []byte, docID string, meta domain.DocumentMeta
 		return nil, err
 	}
 	return append(sealTag(dek, docID), js...), nil
+}
+
+// DedupKey is SHA-256(dek ‖ "dedup" ‖ sum): deterministic per user and content.
+func (f *fakeSealer) DedupKey(dek, sum []byte) ([]byte, error) {
+	h := sha256.New()
+	h.Write(dek)
+	h.Write([]byte("dedup"))
+	h.Write(sum)
+	return h.Sum(nil), nil
 }
 
 func (f *fakeSealer) OpenMeta(dek []byte, docID string, sealed []byte) (domain.DocumentMeta, error) {

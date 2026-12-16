@@ -187,7 +187,8 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 	if in.Size >= 0 && meter.n != in.Size {
 		return domain.DocumentView{}, fmt.Errorf("%w: declared size %d, received %d bytes", domain.ErrInvalidInput, in.Size, meter.n)
 	}
-	sum := hex.EncodeToString(meter.h.Sum(nil))
+	rawSum := meter.h.Sum(nil)
+	sum := hex.EncodeToString(rawSum)
 	if want := expectSHA(); want != "" && !strings.EqualFold(want, sum) {
 		return domain.DocumentView{}, fmt.Errorf("%w: expected %s, got %s", domain.ErrChecksumMismatch, strings.ToLower(want), sum)
 	}
@@ -196,23 +197,32 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 	if err != nil {
 		return domain.DocumentView{}, fmt.Errorf("seal metadata: %w", err)
 	}
+	dedupKey, err := s.Sealer.DedupKey(sess.DEK, rawSum)
+	if err != nil {
+		return domain.DocumentView{}, fmt.Errorf("dedup key: %w", err)
+	}
 	if err := ctx.Err(); err != nil {
 		return domain.DocumentView{}, err
 	}
-	if err := bw.Commit(); err != nil {
-		return domain.DocumentView{}, fmt.Errorf("commit blob: %w", err)
-	}
-	committed = true
-
 	doc := domain.Document{
 		ID:             id,
 		OwnerID:        sess.UserID,
+		BlobID:         id,
+		DedupKey:       dedupKey,
 		SealedMeta:     sealedMeta,
 		Size:           meter.n,
 		CompressedSize: zstdOut.n,
 		StoredSize:     sink.n,
 		CreatedAt:      clockNow(s.Clock),
 	}
+	if v, ok, err := s.createDeduplicated(ctx, doc, meta); err != nil || ok {
+		return v, err // on success the deferred Abort discards the new blob
+	}
+
+	if err := bw.Commit(); err != nil {
+		return domain.DocumentView{}, fmt.Errorf("commit blob: %w", err)
+	}
+	committed = true
 	if err := s.Docs.Create(ctx, doc); err != nil {
 		err = fmt.Errorf("create document: %w", err)
 		if derr := s.Blobs.Delete(context.WithoutCancel(ctx), id); derr != nil {
@@ -221,6 +231,33 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 		return domain.DocumentView{}, err
 	}
 	return newView(doc, meta), nil
+}
+
+// createDeduplicated stores doc pointing at the blob of an existing document of the same
+// owner with the same dedup key, if there is one. ok is false when there is none or it
+// vanished meanwhile (the repository refuses a reference to a blob nobody holds any more):
+// the caller then commits its own blob.
+func (s *DocumentService) createDeduplicated(ctx context.Context, doc domain.Document, meta domain.DocumentMeta) (domain.DocumentView, bool, error) {
+	existing, err := s.Docs.FindByDedupKey(ctx, doc.OwnerID, doc.DedupKey)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.DocumentView{}, false, nil
+	}
+	if err != nil {
+		return domain.DocumentView{}, false, fmt.Errorf("find duplicate: %w", err)
+	}
+	doc.BlobID = existing.StorageID()
+	doc.CompressedSize = existing.CompressedSize // the shared blob's stream, as served
+	doc.StoredSize = existing.StoredSize
+	err = s.Docs.Create(ctx, doc)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.DocumentView{}, false, nil
+	}
+	if err != nil {
+		return domain.DocumentView{}, false, fmt.Errorf("create document: %w", err)
+	}
+	v := newView(doc, meta)
+	v.Deduplicated = true
+	return v, true, nil
 }
 
 // storeRecompressed handles identity and gzip bodies: the original bytes are metered and
@@ -360,17 +397,22 @@ func (s *DocumentService) Get(ctx context.Context, sess domain.Session, id strin
 	return v, err
 }
 
-// Delete removes the row and the blob. Errors: domain.ErrNotFound.
-// The row goes first, so a listing never shows a document whose blob is gone.
+// Delete removes the row and, when no other document shares it, the blob.
+// Errors: domain.ErrNotFound. The row goes first (in a transaction that also checks the
+// blob's references), so a listing never shows a document whose blob is gone.
 func (s *DocumentService) Delete(ctx context.Context, sess domain.Session, id string) error {
 	if !domain.ValidID(id) {
 		return domain.ErrNotFound
 	}
-	if err := s.Docs.Delete(ctx, sess.UserID, id); err != nil {
+	orphan, err := s.Docs.Delete(ctx, sess.UserID, id)
+	if err != nil {
 		return fmt.Errorf("delete document: %w", err)
 	}
-	if err := s.Blobs.Delete(context.WithoutCancel(ctx), id); err != nil {
-		return fmt.Errorf("delete blob %s: %w", id, err)
+	if orphan == "" {
+		return nil
+	}
+	if err := s.Blobs.Delete(context.WithoutCancel(ctx), orphan); err != nil {
+		return fmt.Errorf("delete blob %s: %w", orphan, err)
 	}
 	return nil
 }
@@ -436,14 +478,15 @@ func (s *DocumentService) open(ctx context.Context, ownerID string, dek []byte, 
 	if err != nil {
 		return Content{}, err
 	}
-	rc, err := s.Blobs.Open(ctx, id)
+	blobID := doc.StorageID()
+	rc, err := s.Blobs.Open(ctx, blobID)
 	if err != nil {
-		return Content{}, fmt.Errorf("open blob %s: %w", id, err)
+		return Content{}, fmt.Errorf("open blob %s: %w", blobID, err)
 	}
-	plain, err := s.Sealer.OpenReader(rc, dek, id)
+	plain, err := s.Sealer.OpenReader(rc, dek, blobID)
 	if err != nil {
 		_ = rc.Close()
-		return Content{}, fmt.Errorf("open sealed blob %s: %w", id, err)
+		return Content{}, fmt.Errorf("open sealed blob %s: %w", blobID, err)
 	}
 	if acceptZstd {
 		return Content{

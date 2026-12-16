@@ -82,9 +82,72 @@ type User struct {
 	Nickname     string
 	PasswordHash string
 	WrappedKey   []byte
-	CreatedAt    time.Time
-	Role         Role
-	MaxDocuments *int // nil = the configured default
+	// RecoveryWrappedKey is the same DEK sealed with a key derived from the recovery key;
+	// nil for a user without one (created before v0.3).
+	RecoveryWrappedKey []byte
+	CreatedAt          time.Time
+	Role               Role
+	MaxDocuments       *int // nil = the configured default
+}
+
+// Credentials are the columns of a user that change together when a password or recovery
+// key changes.
+type Credentials struct {
+	PasswordHash       string
+	WrappedKey         []byte
+	RecoveryWrappedKey []byte // nil = no recovery key
+}
+
+// Credentials returns u's current credentials.
+func (u User) Credentials() Credentials {
+	return Credentials{PasswordHash: u.PasswordHash, WrappedKey: u.WrappedKey, RecoveryWrappedKey: u.RecoveryWrappedKey}
+}
+
+// recoveryKeyBytes is the entropy of a recovery key; recoveryKeyGroup is the length of each
+// '-'-separated group of its base32 text.
+const (
+	recoveryKeyBytes = 32
+	recoveryKeyGroup = 8
+)
+
+// NewRecoveryKey returns a random recovery key: 32 bytes, base32 without padding, upper case,
+// in groups of 8 characters separated by '-'.
+func NewRecoveryKey() string {
+	var b [recoveryKeyBytes]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand never fails on supported platforms
+	}
+	return formatRecoveryKey(inviteEncoding.EncodeToString(b[:]))
+}
+
+// ParseRecoveryKey normalises a recovery key typed by a user (spaces and '-' removed, upper
+// case) and returns it in the canonical form NewRecoveryKey produces. A key NewRecoveryKey
+// cannot have produced returns ErrInvalidCredentials.
+func ParseRecoveryKey(s string) (string, error) {
+	s = strings.ToUpper(strings.Map(func(r rune) rune {
+		if r == '-' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, s))
+	b, err := inviteEncoding.DecodeString(s)
+	if err != nil || len(b) != recoveryKeyBytes {
+		return "", ErrInvalidCredentials
+	}
+	clear(b)
+	return formatRecoveryKey(s), nil
+}
+
+func formatRecoveryKey(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s) + len(s)/recoveryKeyGroup)
+	for i := 0; i < len(s); i += recoveryKeyGroup {
+		if i > 0 {
+			sb.WriteByte('-')
+		}
+		sb.WriteString(s[i:min(i+recoveryKeyGroup, len(s))])
+	}
+	return sb.String()
 }
 
 // Role is what a user may do. The zero value behaves as RoleUser.
@@ -172,14 +235,30 @@ func HashInviteCode(code string) []byte {
 
 // Document is what the repository stores. Name, MIME type and SHA-256 live only inside
 // SealedMeta (encrypted), so the database alone reveals sizes and dates, nothing else.
+//
+// Deduplication: documents of one owner with identical content share one blob. BlobID names
+// that blob (and derives its key); it equals ID for the document that wrote it and for every
+// document stored before v0.3. DedupKey is HMAC-SHA256(HKDF(DEK), SHA-256 of the original
+// bytes): equal content of one owner gives equal keys, while the database never holds a
+// plaintext content hash and keys of different users never match. Nil for old documents.
 type Document struct {
 	ID             string
 	OwnerID        string
+	BlobID         string // "" is treated as ID (see StorageID)
+	DedupKey       []byte
 	SealedMeta     []byte
 	Size           int64 // original bytes
 	CompressedSize int64 // zstd stream bytes (what is sent with Content-Encoding: zstd)
-	StoredSize     int64 // bytes on disk after encryption
+	StoredSize     int64 // bytes on disk after encryption (of the shared blob)
 	CreatedAt      time.Time
+}
+
+// StorageID returns the id of the blob holding d's content: BlobID, or ID when it is unset.
+func (d Document) StorageID() string {
+	if d.BlobID == "" {
+		return d.ID
+	}
+	return d.BlobID
 }
 
 // DocumentMeta is the plaintext of Document.SealedMeta.
@@ -199,13 +278,15 @@ type DocumentView struct {
 	CompressedSize int64
 	StoredSize     int64
 	CreatedAt      time.Time
+	// Deduplicated is set on an upload that reused a blob the user already stored.
+	Deduplicated bool
 }
 
 // Usage summarises what a user stores.
 type Usage struct {
 	Documents     int64
 	OriginalBytes int64
-	StoredBytes   int64
+	StoredBytes   int64 // each distinct blob counted once
 	QuotaBytes    int64 // 0 = unlimited
 }
 
@@ -234,6 +315,11 @@ func ValidateCredentials(nickname, password string) error {
 	if !nicknameRe.MatchString(nickname) {
 		return fmt.Errorf("%w: nickname must be 3-32 characters of letters, digits, '_', '.' or '-'", ErrInvalidInput)
 	}
+	return ValidatePassword(password)
+}
+
+// ValidatePassword enforces the password rule of the API contract (8-128 characters).
+func ValidatePassword(password string) error {
 	n := utf8.RuneCountInString(password)
 	if n < 8 || n > 128 {
 		return fmt.Errorf("%w: password must be 8-128 characters", ErrInvalidInput)

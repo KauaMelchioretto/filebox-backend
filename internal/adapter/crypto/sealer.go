@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -35,7 +36,29 @@ const (
 	docInfoPrefix = "filebox:doc:v1:"
 	// metaAADPrefix is followed by the document id in the sealed metadata's AAD.
 	metaAADPrefix = "filebox:meta:v1:"
+	// dedupInfo is the HKDF info of the per-user deduplication key.
+	dedupInfo = "filebox:dedup:v1"
 )
+
+// DedupKey returns HMAC-SHA256(HKDF-SHA256(dek, info "filebox:dedup:v1"), contentSHA256).
+// The stream key of a blob is derived from its blob id (the id of the document that wrote
+// it), so deduplicated documents read the shared blob with the key of its first document.
+func (s *Sealer) DedupKey(dek, contentSHA256 []byte) ([]byte, error) {
+	if len(dek) != dataKeyLen {
+		return nil, fmt.Errorf("crypto: dedup key: %w: data key must be %d bytes", domain.ErrInvalidInput, dataKeyLen)
+	}
+	if len(contentSHA256) != sha256.Size {
+		return nil, fmt.Errorf("crypto: dedup key: %w: content hash must be %d bytes", domain.ErrInvalidInput, sha256.Size)
+	}
+	key, err := hkdf.Key(sha256.New, dek, nil, dedupInfo, dataKeyLen)
+	if err != nil {
+		return nil, fmt.Errorf("crypto: dedup key: %w", err)
+	}
+	defer clear(key)
+	mac := hmac.New(sha256.New, key)
+	mac.Write(contentSHA256)
+	return mac.Sum(nil), nil
+}
 
 // errSealerClosed is returned by writes to a closed seal writer.
 var errSealerClosed = errors.New("crypto: write to closed seal writer")

@@ -20,6 +20,9 @@ const maxTrackedNicknames = 10000
 // password against a real hash, spending the same work as a wrong password.
 const dummyPassword = "filebox: no such user, dummy password"
 
+// dummyUserID binds the dummy wrapped key used by spendDummyUnwrap.
+const dummyUserID = "filebox:dummy-user"
+
 // AuthService registers users, logs them in and resolves tokens to sessions.
 // It keeps per-nickname failure counters in memory, so it must be used through a
 // pointer and not copied after first use.
@@ -37,6 +40,10 @@ type AuthService struct {
 	dummyOnce sync.Once
 	dummyHash string
 	dummyErr  error
+
+	dummyWrapOnce sync.Once
+	dummyWrapped  []byte
+	dummyWrapErr  error
 }
 
 // loginFailures is the consecutive-failure record of one nickname.
@@ -51,22 +58,25 @@ type loginFailures struct {
 // a valid, unused, unrevoked and unexpired invite, consumed atomically with the insert; in
 // RegistrationOpen mode inviteCode is ignored.
 // Errors: domain.ErrInvalidInput, domain.ErrInvalidInvite, domain.ErrNicknameTaken.
-func (s *AuthService) Register(ctx context.Context, nickname, password, inviteCode string) (domain.User, error) {
+//
+// The DEK is also wrapped with a new recovery key, returned once in Registration.RecoveryKey
+// and never stored.
+func (s *AuthService) Register(ctx context.Context, nickname, password, inviteCode string) (Registration, error) {
 	if err := domain.ValidateCredentials(nickname, password); err != nil {
-		return domain.User{}, err
+		return Registration{}, err
 	}
 	var codeHash []byte
 	invite := s.Config.Registration != RegistrationOpen
 	if invite {
 		h, err := domain.ParseInviteCode(inviteCode)
 		if err != nil {
-			return domain.User{}, err
+			return Registration{}, err
 		}
 		codeHash = h
 	}
-	u, err := s.newUser(ctx, nickname, password, domain.RoleUser)
+	u, recoveryKey, err := s.newUser(ctx, nickname, password, domain.RoleUser, true)
 	if err != nil {
-		return domain.User{}, err
+		return Registration{}, err
 	}
 	if invite {
 		err = s.Users.CreateWithInvite(ctx, u, codeHash, u.CreatedAt)
@@ -74,9 +84,178 @@ func (s *AuthService) Register(ctx context.Context, nickname, password, inviteCo
 		err = s.Users.Create(ctx, u)
 	}
 	if err != nil {
-		return domain.User{}, fmt.Errorf("create user: %w", err)
+		return Registration{}, fmt.Errorf("create user: %w", err)
 	}
+	return Registration{User: u, RecoveryKey: recoveryKey}, nil
+}
+
+// Recover sets a new password for nickname with its recovery key: it unwraps the DEK with
+// the key, wraps it with newPassword and with a new recovery key (returned once), stores
+// all three atomically and revokes every session of the user. Documents are not touched.
+// A wrong nickname or key and a user without a recovery key return
+// domain.ErrInvalidCredentials after comparable work and count as a failure in the
+// per-nickname lock-out (*domain.RetryAfterError). Invalid nickname or new password:
+// domain.ErrInvalidInput.
+func (s *AuthService) Recover(ctx context.Context, nickname, recoveryKey, newPassword string) (string, error) {
+	if err := domain.ValidateCredentials(nickname, newPassword); err != nil {
+		return "", err
+	}
+	key := strings.ToLower(nickname)
+	if wait := s.lockedFor(key, clockNow(s.Clock)); wait > 0 {
+		return "", &domain.RetryAfterError{After: wait}
+	}
+	canonical, err := domain.ParseRecoveryKey(recoveryKey)
+	if err != nil {
+		s.recordFailure(key, clockNow(s.Clock))
+		return "", domain.ErrInvalidCredentials
+	}
+	u, err := s.Users.GetByNickname(ctx, nickname)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return "", fmt.Errorf("look up user: %w", err)
+	}
+	if err != nil || u.RecoveryWrappedKey == nil {
+		if err := s.spendDummyUnwrap(canonical); err != nil {
+			return "", err
+		}
+		s.recordFailure(key, clockNow(s.Clock))
+		return "", domain.ErrInvalidCredentials
+	}
+	dek, err := s.Keys.Unwrap(canonical, u.ID, u.RecoveryWrappedKey)
+	if errors.Is(err, domain.ErrInvalidCredentials) {
+		s.recordFailure(key, clockNow(s.Clock))
+		return "", domain.ErrInvalidCredentials
+	}
+	if err != nil {
+		return "", fmt.Errorf("unwrap data key: %w", err)
+	}
+	defer clear(dek)
+
+	hash, err := s.Hasher.Hash(newPassword)
+	if err != nil {
+		return "", fmt.Errorf("hash password: %w", err)
+	}
+	wrapped, err := s.Keys.Wrap(newPassword, u.ID, dek)
+	if err != nil {
+		return "", fmt.Errorf("wrap data key: %w", err)
+	}
+	next, recWrapped, err := s.newRecovery(u.ID, dek)
+	if err != nil {
+		return "", err
+	}
+	to := domain.Credentials{PasswordHash: hash, WrappedKey: wrapped, RecoveryWrappedKey: recWrapped}
+	if err := s.Users.UpdateCredentials(ctx, u.ID, u.Credentials(), to); err != nil {
+		return "", fmt.Errorf("store credentials: %w", err)
+	}
+	s.resetFailures(key)
+	s.Sessions.DeleteUser(u.ID, "")
+	return next, nil
+}
+
+// ChangePassword verifies current, re-hashes newPassword and re-wraps the session's DEK with
+// it in one update, then revokes every other session of the user (token stays valid).
+// Errors: domain.ErrInvalidInput (new password), domain.ErrInvalidCredentials (wrong current
+// password, counted in the lock-out), *domain.RetryAfterError.
+func (s *AuthService) ChangePassword(ctx context.Context, sess domain.Session, token, current, newPassword string) error {
+	if err := domain.ValidatePassword(newPassword); err != nil {
+		return err
+	}
+	u, err := s.verifySessionPassword(ctx, sess, current)
+	if err != nil {
+		return err
+	}
+	hash, err := s.Hasher.Hash(newPassword)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+	wrapped, err := s.Keys.Wrap(newPassword, u.ID, sess.DEK)
+	if err != nil {
+		return fmt.Errorf("wrap data key: %w", err)
+	}
+	to := domain.Credentials{PasswordHash: hash, WrappedKey: wrapped, RecoveryWrappedKey: u.RecoveryWrappedKey}
+	if err := s.Users.UpdateCredentials(ctx, u.ID, u.Credentials(), to); err != nil {
+		return fmt.Errorf("store credentials: %w", err)
+	}
+	s.Sessions.DeleteUser(u.ID, token)
+	return nil
+}
+
+// RegenerateRecoveryKey verifies password and replaces the user's recovery key with a new
+// one wrapping the session's DEK; the previous key stops working. Errors: as ChangePassword.
+func (s *AuthService) RegenerateRecoveryKey(ctx context.Context, sess domain.Session, password string) (string, error) {
+	u, err := s.verifySessionPassword(ctx, sess, password)
+	if err != nil {
+		return "", err
+	}
+	next, recWrapped, err := s.newRecovery(u.ID, sess.DEK)
+	if err != nil {
+		return "", err
+	}
+	to := u.Credentials()
+	to.RecoveryWrappedKey = recWrapped
+	if err := s.Users.UpdateCredentials(ctx, u.ID, u.Credentials(), to); err != nil {
+		return "", fmt.Errorf("store recovery key: %w", err)
+	}
+	return next, nil
+}
+
+// verifySessionPassword loads the session's user and checks password against it, honouring
+// and feeding the per-nickname lock-out.
+func (s *AuthService) verifySessionPassword(ctx context.Context, sess domain.Session, password string) (domain.User, error) {
+	if len(sess.DEK) == 0 {
+		return domain.User{}, domain.ErrUnauthorized
+	}
+	u, err := s.Users.GetByID(ctx, sess.UserID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return domain.User{}, domain.ErrUnauthorized
+	}
+	if err != nil {
+		return domain.User{}, fmt.Errorf("look up user: %w", err)
+	}
+	key := strings.ToLower(u.Nickname)
+	if wait := s.lockedFor(key, clockNow(s.Clock)); wait > 0 {
+		return domain.User{}, &domain.RetryAfterError{After: wait}
+	}
+	ok, err := s.Hasher.Verify(password, u.PasswordHash)
+	if err != nil {
+		return domain.User{}, fmt.Errorf("verify password: %w", err)
+	}
+	if !ok {
+		s.recordFailure(key, clockNow(s.Clock))
+		return domain.User{}, domain.ErrInvalidCredentials
+	}
+	s.resetFailures(key)
 	return u, nil
+}
+
+// newRecovery returns a new recovery key and dek wrapped with it for userID.
+func (s *AuthService) newRecovery(userID string, dek []byte) (string, []byte, error) {
+	key := domain.NewRecoveryKey()
+	wrapped, err := s.Keys.Wrap(key, userID, dek)
+	if err != nil {
+		return "", nil, fmt.Errorf("wrap data key with recovery key: %w", err)
+	}
+	return key, wrapped, nil
+}
+
+// spendDummyUnwrap unwraps a dummy wrapped key with key, so that recovering an unknown
+// nickname (or one without a recovery key) costs as much as a wrong recovery key.
+func (s *AuthService) spendDummyUnwrap(key string) error {
+	s.dummyWrapOnce.Do(func() {
+		dek, err := s.Keys.NewDataKey()
+		if err != nil {
+			s.dummyWrapErr = err
+			return
+		}
+		defer clear(dek)
+		s.dummyWrapped, s.dummyWrapErr = s.Keys.Wrap(domain.NewRecoveryKey(), dummyUserID, dek)
+	})
+	if s.dummyWrapErr != nil {
+		return fmt.Errorf("wrap dummy key: %w", s.dummyWrapErr)
+	}
+	if dek, err := s.Keys.Unwrap(key, dummyUserID, s.dummyWrapped); err == nil {
+		clear(dek)
+	}
+	return nil
 }
 
 // EnsureAdmin makes sure nickname exists with role admin. A missing user is created with
@@ -99,7 +278,9 @@ func (s *AuthService) EnsureAdmin(ctx context.Context, nickname, password string
 	case !errors.Is(err, domain.ErrNotFound):
 		return fmt.Errorf("look up admin: %w", err)
 	}
-	u, err := s.newUser(ctx, nickname, password, domain.RoleAdmin)
+	// The bootstrap admin gets no recovery key (nobody could see it); it can create one
+	// with POST /v1/me/recovery-key.
+	u, _, err := s.newUser(ctx, nickname, password, domain.RoleAdmin, false)
 	if err != nil {
 		return err
 	}
@@ -109,18 +290,19 @@ func (s *AuthService) EnsureAdmin(ctx context.Context, nickname, password string
 	return nil
 }
 
-// newUser hashes the password and creates and wraps a new DEK; it does not store the user.
-func (s *AuthService) newUser(ctx context.Context, nickname, password string, role domain.Role) (domain.User, error) {
+// newUser hashes the password and creates and wraps a new DEK, also with a new recovery key
+// (returned) when withRecovery is set; it does not store the user.
+func (s *AuthService) newUser(ctx context.Context, nickname, password string, role domain.Role, withRecovery bool) (domain.User, string, error) {
 	if err := ctx.Err(); err != nil {
-		return domain.User{}, err
+		return domain.User{}, "", err
 	}
 	hash, err := s.Hasher.Hash(password)
 	if err != nil {
-		return domain.User{}, fmt.Errorf("hash password: %w", err)
+		return domain.User{}, "", fmt.Errorf("hash password: %w", err)
 	}
 	dek, err := s.Keys.NewDataKey()
 	if err != nil {
-		return domain.User{}, fmt.Errorf("create data key: %w", err)
+		return domain.User{}, "", fmt.Errorf("create data key: %w", err)
 	}
 	defer clear(dek)
 	u := domain.User{
@@ -131,9 +313,17 @@ func (s *AuthService) newUser(ctx context.Context, nickname, password string, ro
 		Role:         role,
 	}
 	if u.WrappedKey, err = s.Keys.Wrap(password, u.ID, dek); err != nil {
-		return domain.User{}, fmt.Errorf("wrap data key: %w", err)
+		return domain.User{}, "", fmt.Errorf("wrap data key: %w", err)
 	}
-	return u, nil
+	if !withRecovery {
+		return u, "", nil
+	}
+	recoveryKey, recWrapped, err := s.newRecovery(u.ID, dek)
+	if err != nil {
+		return domain.User{}, "", err
+	}
+	u.RecoveryWrappedKey = recWrapped
+	return u, recoveryKey, nil
 }
 
 // Login verifies the password, unwraps the DEK and creates a session. Unknown nickname and

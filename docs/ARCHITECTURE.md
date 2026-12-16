@@ -32,8 +32,25 @@ Dependencies point inwards: adapters import `app` and `domain`; `app` imports on
 * The password hash used for login is a separate Argon2id PHC string with its own salt.
 * At login the DEK is unwrapped and kept **only in memory** in the session. A process restart
   logs everybody out; nobody can read stored documents without a password.
-* Changing a password only re-wraps the DEK (not implemented in v0.1). A forgotten password
-  means the documents cannot be recovered — by design.
+* Changing a password (`POST /v1/me/password`) only re-wraps the DEK; documents are never
+  re-encrypted. Hash and wrapped key change in one compare-and-swap update; other sessions are revoked.
+* **Recovery key** (v0.3): 32 random bytes, base32 in groups of 8. At registration the same DEK
+  is also wrapped with it (`recovery_wrapped_key`, same format and AAD as `wrapped_key`); the key
+  itself is shown once and never stored or logged. `POST /v1/auth/recover` unwraps the DEK with
+  it, sets the new password and rotates the recovery key atomically, and revokes all sessions;
+  failures count in the per-nickname lock-out. Without password and recovery key the documents
+  cannot be recovered — by design.
+
+## Deduplication (v0.3)
+
+* `dedup_key = HMAC-SHA256(HKDF-SHA256(DEK, info="filebox:dedup:v1"), SHA-256(original))`: per user,
+  and the database never holds a plaintext content hash.
+* An upload still streams into a new blob; at the end, if a document of the same owner has the same
+  `dedup_key`, the new blob is aborted and the row points to the existing `blob_id` (inserted only
+  while that blob is still referenced, in the same statement).
+* The stream key derives from `blob_id` (= id of the document that wrote it; old rows: `blob_id = id`);
+  metadata stays sealed per document id. Delete removes the row and checks remaining references in
+  one transaction; the blob is deleted only when none remain. Usage counts each blob once.
 
 ## Stored document format (`.fbx` blob)
 
