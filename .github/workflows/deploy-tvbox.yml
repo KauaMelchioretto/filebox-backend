@@ -1,0 +1,72 @@
+name: Deploy tvbox
+
+# Implanta no tvbox pela tailnet a cada tag vX.Y.Z (ou manualmente).
+# Desligado até a variável de repositório TVBOX_DEPLOY = 'true'. Configuração em README.md › CI/CD.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-tvbox
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: vars.TVBOX_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    environment: tvbox
+    env:
+      TVBOX_HOST: ${{ vars.TVBOX_HOST || 'tvbox-casa' }}
+      TVBOX_USER: ${{ vars.TVBOX_USER || 'compsteam' }}
+      TVBOX_DIR: ${{ vars.TVBOX_DIR || 'filebox' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Build linux/arm64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o filebox-linux-arm64 ./cmd/filebox
+
+      - name: Join tailnet
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: SSH key
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.TVBOX_SSH_KEY }}" > ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.TVBOX_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+
+      - name: Upload binary and Dockerfile
+        run: |
+          scp filebox-linux-arm64 "$TVBOX_USER@$TVBOX_HOST:$TVBOX_DIR/dist/filebox-linux-arm64.new"
+          scp deploy/Dockerfile.prebuilt "$TVBOX_USER@$TVBOX_HOST:$TVBOX_DIR/Dockerfile"
+
+      - name: Rebuild and restart
+        run: |
+          ssh "$TVBOX_USER@$TVBOX_HOST" TVBOX_DIR="$TVBOX_DIR" sh -s <<'EOF'
+          set -eu
+          cd "$HOME/$TVBOX_DIR"
+          mv dist/filebox-linux-arm64.new dist/filebox-linux-arm64
+          sudo -n docker build -q -t filebox-backend:local .
+          sudo -n docker compose up -d
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8081/readyz >/dev/null; then echo "ready"; exit 0; fi
+            sleep 2
+          done
+          sudo -n docker logs --tail 30 filebox-filebox-1
+          exit 1
+          EOF

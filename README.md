@@ -10,7 +10,7 @@ própria do usuário, que é protegida pela senha dele.
 * Contrato da API (API-first): [`api/openapi.yaml`](api/openapi.yaml)
 * Arquitetura e formato de armazenamento: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
-## Status — v0.1 (MVP)
+## Status — v0.3
 
 | Item | Estado |
 |---|---|
@@ -25,7 +25,34 @@ própria do usuário, que é protegida pela senha dele.
 | Testes automatizados (adapters, casos de uso e fluxo HTTP) | ✅ |
 | Troca de senha e chave de recuperação (documentos continuam legíveis) — v0.3 | ✅ |
 | Deduplicação por usuário (um blob por conteúdo idêntico) — v0.3 | ✅ |
-| Frontend, CI/CD | 🔜 ver [Roadmap](#roadmap) |
+| Roles user/admin, admin criado no warmup, cadastro por convite, cota por usuário, limite por IP — v0.2 | ✅ |
+| CI/CD (GitHub Actions: testes, release, imagem GHCR, deploy no tvbox) | ✅ |
+| Frontend React: [`filebox-frontend`](https://github.com/KauaMelchioretto/filebox-frontend) | ✅ |
+
+## Primeiro acesso: conta de administrador
+
+Não existe conta padrão nem senha embutida. O admin é criado (ou um usuário existente é promovido)
+**no início do processo** quando as duas variáveis estão definidas no `.env`:
+
+```sh
+FILEBOX_ADMIN_NICKNAME=admin
+FILEBOX_ADMIN_PASSWORD=<senha forte, mínimo 8 caracteres>
+```
+
+O log mostra `admin account ready`. Se o usuário já existe, a senha do `.env` é ignorada (a senha
+atual dele continua valendo). Depois disso a senha pode até sair do `.env`.
+
+Com `FILEBOX_REGISTRATION=invite` (padrão) ninguém se cadastra sem convite. Fluxo da primeira conta
+comum:
+
+1. Entre como admin (no site, ou `POST /v1/auth/login`).
+2. Gere um convite (**Administração › Convites**, ou `POST /v1/admin/invites`); o código aparece uma vez.
+3. Passe o código à pessoa, que se cadastra em **Criar conta** com apelido, senha e convite.
+4. Guarde a **chave de recuperação** mostrada após o cadastro: é o único jeito de redefinir a senha
+   sem perder os documentos.
+
+O admin criado no warmup **não recebe chave de recuperação** (ninguém a veria): gere uma em
+**Conta › Chave de recuperação** logo após o primeiro login.
 
 ## Como funciona
 
@@ -124,11 +151,34 @@ sudo docker compose up -d
   (para desligar: `tailscale funnel --https=443 off`).
 * O `Dockerfile` da raiz é multi-stage (compila e gera a imagem `scratch`), para uso em CI.
 
+## CI/CD (GitHub Actions)
+
+| Workflow | Quando | O que faz |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | push na `main`, PR | gofmt, `go vet`, `go test -race` com cobertura, govulncheck, build arm64, lint do OpenAPI |
+| [`release.yml`](.github/workflows/release.yml) | tag `vX.Y.Z` | binários linux arm64/amd64 + `SHA256SUMS` no GitHub Release; imagem `ghcr.io/kauamelchioretto/filebox-backend` (arm64/amd64) |
+| [`deploy-tvbox.yml`](.github/workflows/deploy-tvbox.yml) | tag `vX.Y.Z` ou manual | entra na tailnet, copia o binário para o tvbox, reconstrói a imagem e espera o `/readyz` |
+
+Para lançar: `git tag v0.3.0 && git push origin v0.3.0`.
+
+O deploy fica **desligado** até você configurar (uma vez):
+
+1. **Tailscale:** crie um OAuth client (escopo `auth_keys`, tag `tag:ci`) e libere `tag:ci` → tvbox
+   na ACL. Secrets `TS_OAUTH_CLIENT_ID` e `TS_OAUTH_SECRET`.
+2. **SSH:** gere uma chave só para o CI (`ssh-keygen -t ed25519 -f filebox-ci`), adicione a pública
+   em `~/.ssh/authorized_keys` do tvbox. Secrets `TVBOX_SSH_KEY` (privada) e `TVBOX_KNOWN_HOSTS`
+   (saída de `ssh-keyscan tvbox-casa` rodado dentro da tailnet).
+3. **sudo sem senha só para o Docker** no tvbox (o deploy usa `sudo -n docker`):
+   `echo 'compsteam ALL=(root) NOPASSWD: /usr/bin/docker' | sudo tee /etc/sudoers.d/filebox-ci`
+   (avalie o risco: quem tiver essa chave SSH controla o Docker da box).
+4. Variável de repositório `TVBOX_DEPLOY=true` (opcionais: `TVBOX_HOST`, `TVBOX_USER`, `TVBOX_DIR`)
+   e um environment `tvbox` (pode exigir aprovação manual).
+
 ## Testando a API
 
 ```sh
 API=https://<seu-host>.ts.net
-curl -X POST $API/v1/auth/register -H 'Content-Type: application/json' -d '{"nickname":"eu","password":"senha-forte-123"}'
+curl -X POST $API/v1/auth/register -H 'Content-Type: application/json' -d '{"nickname":"eu","password":"senha-forte-123","invite_code":"<código do convite>"}'
 TOKEN=$(curl -s -X POST $API/v1/auth/login -H 'Content-Type: application/json' -d '{"nickname":"eu","password":"senha-forte-123"}' | jq -r .access_token)
 curl -X POST "$API/v1/documents?name=a.txt" -H "Authorization: Bearer $TOKEN" --data-binary @a.txt
 zstd -c grande.bak | curl -X POST "$API/v1/documents?name=grande.bak" -H "Authorization: Bearer $TOKEN" -H 'Content-Encoding: zstd' --data-binary @-
@@ -148,24 +198,22 @@ sudo docker run --rm -it -v /home/compsteam/filebox/data:/data alpine:3.20 \
 ## Limitações conhecidas
 
 * Reiniciar o container desloga todos (as chaves abertas só existem na memória) — intencional.
-* Senha esquecida = documentos irrecuperáveis (ainda sem chave de recuperação).
-* Qualquer pessoa com a URL pública pode se cadastrar.
+* Senha **e** chave de recuperação perdidas = documentos irrecuperáveis (por design).
 * Cobertura de testes do upload retomável na camada `app` ainda baixa (coberto pelo teste HTTP).
 
 ## Roadmap
 
 **Próximos passos**
-- [ ] **Frontend** `filebox-frontend` em React (último estável) + Vite: login, lista, upload com
-      arrastar-e-soltar, compactação no navegador (`CompressionStream`), barra de progresso;
-      hospedagem na Vercel apontando para a URL do Funnel.
-- [ ] **CI/CD com GitHub Actions:** lint (golangci-lint), testes com cobertura mínima, validação do
-      OpenAPI, build multi-arch (amd64/arm64), release com release-please e imagem no GHCR.
-- [ ] **Script de deploy** (`deploy/deploy-tvbox.sh`): compilar, copiar e subir com um comando.
-- [ ] **Controle de cadastro:** desligar registro aberto ou usar convites.
+- [x] **Frontend** `filebox-frontend` em React + Vite (login, documentos, conta, administração).
+- [ ] Frontend: upload retomável em partes (`/v1/uploads`) e compactação no navegador.
+- [x] **CI/CD com GitHub Actions:** gofmt, vet, testes com `-race`, govulncheck, lint do OpenAPI,
+      release com binários, imagem multi-arch no GHCR e deploy no tvbox pela tailnet.
+- [ ] golangci-lint e cobertura mínima no CI.
+- [x] **Controle de cadastro:** convites emitidos pelo admin.
 
 **Segurança e dados**
 - [x] Troca de senha (apenas recifra a chave do usuário) e chave de recuperação exibida no cadastro.
-- [ ] Limite de requisições por IP, além do bloqueio por apelido já existente.
+- [x] Limite de requisições por IP, além do bloqueio por apelido já existente.
 - [ ] Rotina de verificação periódica dos arquivos (detecta corrupção no eMMC pela autenticação do AES-GCM).
 - [ ] Backup externo cifrado (ex.: rclone para nuvem; os dados já saem cifrados).
 
