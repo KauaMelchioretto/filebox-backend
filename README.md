@@ -28,6 +28,7 @@ própria do usuário, que é protegida pela senha dele.
 | Roles user/admin, admin criado no warmup, cadastro por convite, cota por usuário, limite por IP — v0.2 | ✅ |
 | CI/CD (GitHub Actions: testes, release, imagem GHCR, deploy no tvbox) | ✅ |
 | Frontend React: [`filebox-frontend`](https://github.com/KauaMelchioretto/filebox-frontend) | ✅ |
+| Conversão de arquivos entre formatos compatíveis | ⏳ |
 
 ## Primeiro acesso: conta de administrador
 
@@ -203,34 +204,64 @@ sudo docker run --rm -it -v /home/compsteam/filebox/data:/data alpine:3.20 \
   sh -c "apk add -q sqlite && sqlite3 /data/filebox.db"
 ```
 
+## Conversão de arquivos
+
+A conversão de documentos está planejada como uma nova funcionalidade da API e do frontend. O
+objetivo é permitir que o usuário escolha um formato de saída compatível com o tipo do arquivo
+original e receba uma cópia convertida sem substituir ou excluir o documento armazenado.
+
+O escopo inicial inclui:
+
+* seleção do formato de saída pelo cliente;
+* validação da combinação entre formato de origem e formato solicitado;
+* geração do arquivo convertido em processamento isolado;
+* disponibilização da cópia convertida para download;
+* preservação do documento original;
+* resposta clara para formatos não suportados ou falhas de conversão.
+
+Os formatos suportados, o contrato HTTP, o mecanismo de conversão e os limites de tamanho serão
+definidos durante a implementação. Os detalhes iniciais estão acompanhados pela
+[#4](https://github.com/KauaMelchioretto/filebox-backend/issues/4).
+
 ## Limitações conhecidas
 
 * Reiniciar o container desloga todos (as chaves abertas só existem na memória) — intencional.
 * Senha **e** chave de recuperação perdidas = documentos irrecuperáveis (por design).
-* Cobertura de testes do upload retomável na camada `app` ainda baixa (coberto pelo teste HTTP).
+* Cobertura de testes do upload retomável na camada `app` ainda baixa (coberto pelo teste HTTP);
+  acompanhar em [#13](https://github.com/KauaMelchioretto/filebox-backend/issues/13).
 
 ## Roadmap
 
 **Próximos passos**
 - [x] **Frontend** `filebox-frontend` em React + Vite (login, documentos, conta, administração).
-- [ ] Frontend: upload retomável em partes (`/v1/uploads`) e compactação no navegador.
+- [ ] Frontend: upload retomável em partes (`/v1/uploads`) e compactação no navegador
+      ([#5](https://github.com/KauaMelchioretto/filebox-backend/issues/5)).
 - [x] **CI/CD com GitHub Actions:** gofmt, vet, testes com `-race`, govulncheck, lint do OpenAPI,
       release com binários, imagem multi-arch no GHCR e deploy no tvbox pela tailnet.
-- [ ] golangci-lint e cobertura mínima no CI.
+- [ ] golangci-lint e cobertura mínima no CI
+      ([#6](https://github.com/KauaMelchioretto/filebox-backend/issues/6)).
 - [x] **Controle de cadastro:** convites emitidos pelo admin.
+- [ ] Conversão de arquivos entre formatos compatíveis
+      ([#4](https://github.com/KauaMelchioretto/filebox-backend/issues/4)).
 
 **Segurança e dados**
 - [x] Troca de senha (apenas recifra a chave do usuário) e chave de recuperação exibida no cadastro.
 - [x] Limite de requisições por IP, além do bloqueio por apelido já existente.
-- [ ] Rotina de verificação periódica dos arquivos (detecta corrupção no eMMC pela autenticação do AES-GCM).
-- [ ] Backup externo cifrado (ex.: rclone para nuvem; os dados já saem cifrados).
+- [ ] Rotina de verificação periódica dos arquivos (detecta corrupção no eMMC pela autenticação do AES-GCM)
+      ([#7](https://github.com/KauaMelchioretto/filebox-backend/issues/7)).
+- [ ] Backup externo cifrado (ex.: rclone para nuvem; os dados já saem cifrados)
+      ([#8](https://github.com/KauaMelchioretto/filebox-backend/issues/8)).
 
 **Desempenho e armazenamento**
-- [ ] Cliente CLI que compacta com zstd antes de enviar (~10× mais rápido em arquivos grandes).
+- [ ] Cliente CLI que compacta com zstd antes de enviar (~10× mais rápido em arquivos grandes)
+      ([#9](https://github.com/KauaMelchioretto/filebox-backend/issues/9)).
 - [x] Deduplicação por usuário (mesmo arquivo guardado uma vez).
-- [ ] Download retomável (`Range`).
-- [ ] Suporte a HD/SSD externo via USB para mais espaço e menos desgaste do eMMC.
-- [ ] Mais variáveis de configuração (níveis de zstd, TTLs, limites de upload) e métricas.
+- [ ] Download retomável (`Range`)
+      ([#10](https://github.com/KauaMelchioretto/filebox-backend/issues/10)).
+- [ ] Suporte a HD/SSD externo via USB para mais espaço e menos desgaste do eMMC
+      ([#11](https://github.com/KauaMelchioretto/filebox-backend/issues/11)).
+- [ ] Mais variáveis de configuração (níveis de zstd, TTLs, limites de upload) e métricas
+      ([#12](https://github.com/KauaMelchioretto/filebox-backend/issues/12)).
 
 ## Contribuindo
 
