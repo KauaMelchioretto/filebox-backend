@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import http.client
 import json
 import math
@@ -12,6 +13,7 @@ import socket
 from statistics import median
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -68,8 +70,66 @@ def measure(port, workers, samples, operation):
     return (median(timings), timings[math.ceil(0.95 * samples) - 1], samples / elapsed), results
 
 
-def benchmark(port, args, password):
+def conversion_load(port, token, source, stop, ready):
+    """Keep two jobs outstanding and remove every converted copy after use."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=65)
+    pending, waits, durations = [], [], []
+    try:
+        while not stop.is_set() or pending:
+            while len(pending) < 2 and not stop.is_set():
+                job = request(conn, "POST", f"/v1/documents/{source}/conversions",
+                              202, token, b'{"target_format":"xlsx"}', "application/json")
+                pending.append(json.loads(job)["id"])
+            ready.set()
+            if not pending:
+                break
+            job = json.loads(request(conn, "GET", f"/v1/conversions/{pending[0]}", 200, token))
+            if job["status"] == "failed":
+                raise RuntimeError(f"Conversion failed: {job['error_code']}")
+            if job["status"] != "succeeded":
+                time.sleep(0.025)
+                continue
+            created, started, finished = (datetime.fromisoformat(job[key].replace("Z", "+00:00"))
+                                          for key in ("created_at", "started_at", "finished_at"))
+            waits.append((started - created).total_seconds() * 1000)
+            durations.append((finished - started).total_seconds() * 1000)
+            request(conn, "DELETE", f"/v1/documents/{job['output_document_id']}", 204, token)
+            pending.pop(0)
+    finally:
+        conn.close()
+        ready.set()
+    index = math.ceil(len(waits) * 0.95) - 1
+    print(f"CSV to XLSX: jobs={len(waits)}, queue p95={sorted(waits)[index]:.2f} ms, "
+          f"execution p95={sorted(durations)[index]:.2f} ms")
+
+
+def peak_rss(pid, stop):
+    """Sample server and codec RSS together on Linux, including shared mappings."""
+    proc = Path("/proc")
+    server = proc / str(pid)
+    if not (server / "status").exists():
+        return
+    peak = 0
+    while not stop.is_set():
+        try:
+            children = {child for f in (server / "task").glob("*/children")
+                        for child in f.read_text().split()}
+            paths = [server] + [proc / child for child in children]
+            total = sum(int(line.split()[1]) for p in paths
+                        for line in (p / "status").read_text().splitlines()
+                        if line.startswith("VmRSS:"))
+            peak = max(peak, total)
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # A codec may have exited between samples.
+        stop.wait(0.05)
+    print(f"Sampled peak RSS (server + codecs): {peak / 1024:.1f} MiB")
+
+
+def benchmark(port, args, password, pid):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    pool = ThreadPoolExecutor(max_workers=2)
+    stop, ready = threading.Event(), threading.Event()
+    tasks = []
     try:
         credentials = json.dumps({"nickname": "benchmark", "password": password})
         session = request(conn, "POST", "/v1/auth/login", 200, body=credentials,
@@ -100,6 +160,15 @@ def benchmark(port, args, password):
             unique = index.to_bytes(8, "big")
             return upload(target, unique + payload[8:])
 
+        tasks.append(pool.submit(peak_rss, pid, stop))
+        if args.conversions:
+            csv = b"id,value\n" + b"0001,sample\n" * 5000
+            source = json.loads(request(conn, "POST", "/v1/documents?name=load.csv",
+                                        201, token, csv, "text/csv"))["id"]
+            tasks.append(pool.submit(conversion_load, port, token, source, stop, ready))
+            ready.wait()
+            if tasks[-1].done():
+                tasks[-1].result()
         print("operation  clients  sample/round  p50(ms)  p95(ms)     req/s    MiB/s", flush=True)
         for workers in args.concurrency:
             for label, operation, samples in (
@@ -120,7 +189,11 @@ def benchmark(port, args, password):
                 print(f"{label:9} {workers:7} {samples:13} {p50:8.2f} {p95:8.2f} "
                       f"{rate:9.2f} {bandwidth:>8}", flush=True)
     finally:
+        stop.set()
+        pool.shutdown()
         conn.close()
+    for task in tasks:
+        task.result()
 
 
 def main():
@@ -130,6 +203,8 @@ def main():
     parser.add_argument("--query-samples", type=int, default=800)
     parser.add_argument("--transfer-samples", type=int, default=64)
     parser.add_argument("--payload-mib", type=int, default=1)
+    parser.add_argument("--conversions", action="store_true",
+                        help="run CSV to XLSX jobs during all HTTP samples")
     args = parser.parse_args()
     if min(*args.concurrency, args.rounds, args.payload_mib) < 1:
         parser.error("concurrency, rounds and payload size must be positive")
@@ -159,7 +234,7 @@ def main():
                                        stdout=log, stderr=subprocess.STDOUT)
             try:
                 wait_for_server(process, port)
-                benchmark(port, args, env["FILEBOX_ADMIN_PASSWORD"])
+                benchmark(port, args, env["FILEBOX_ADMIN_PASSWORD"], process.pid)
             except RuntimeError:
                 log.seek(0)
                 print(log.read().decode(errors="replace"))

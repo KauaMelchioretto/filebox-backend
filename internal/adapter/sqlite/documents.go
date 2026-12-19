@@ -38,16 +38,22 @@ func scanDoc(s scanner) (domain.Document, error) {
 // blob belongs to another document is inserted only while a document of the same owner still
 // references that blob (checked in the same statement), otherwise domain.ErrNotFound.
 func (r *DocumentRepo) Create(ctx context.Context, d domain.Document) error {
+	return insertDocument(ctx, r.db.sql, d)
+}
+
+func insertDocument(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, d domain.Document) error {
 	blobID := d.StorageID()
 	args := []any{d.ID, d.OwnerID, blobID, nullBytes(d.DedupKey), d.SealedMeta, d.Size, d.CompressedSize, d.StoredSize, toNanos(d.CreatedAt)}
 	if blobID == d.ID {
-		if _, err := r.db.sql.ExecContext(ctx,
+		if _, err := db.ExecContext(ctx,
 			`INSERT INTO documents (`+docColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...); err != nil {
 			return fmt.Errorf("create document: %w", err)
 		}
 		return nil
 	}
-	res, err := r.db.sql.ExecContext(ctx,
+	res, err := db.ExecContext(ctx,
 		`INSERT INTO documents (`+docColumns+`) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 WHERE EXISTS (SELECT 1 FROM documents WHERE owner_id = ? AND blob_id = ?)`,
 		append(args, d.OwnerID, blobID)...)

@@ -79,7 +79,17 @@ func (e *sessionEntry) dead(now time.Time, idle time.Duration) bool {
 // Sweep) wipes only the store's DEK, never one that a request is still using, and the
 // caller should wipe its copy when done.
 func (st *SessionStore) Get(token string) (domain.Session, error) {
+	return st.lookup(hashToken(token), true)
+}
+
+// Grant binds a background operation to the same revocable session without
+// retaining the bearer token, copying its key in the queue or extending idle time.
+func (st *SessionStore) Grant(token string) func() (domain.Session, error) {
 	k := hashToken(token)
+	return func() (domain.Session, error) { return st.lookup(k, false) }
+}
+
+func (st *SessionStore) lookup(k key, refresh bool) (domain.Session, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	e, ok := st.m[k]
@@ -92,7 +102,9 @@ func (st *SessionStore) Get(token string) (domain.Session, error) {
 		delete(st.m, k)
 		return domain.Session{}, fmt.Errorf("session expired: %w", domain.ErrUnauthorized)
 	}
-	e.lastSeen = now
+	if refresh {
+		e.lastSeen = now
+	}
 	s := e.s
 	s.DEK = bytes.Clone(e.s.DEK)
 	return s, nil

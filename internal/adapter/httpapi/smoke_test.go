@@ -2,9 +2,11 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/blobstore"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/compress"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/conversion"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/crypto"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/httpapi"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/memstore"
@@ -87,11 +90,12 @@ func newServer(t *testing.T) *httptest.Server {
 	docsRepo := sqlite.NewDocumentRepo(db)
 	limits := app.Limits{ChunkSize: 16, UploadTTL: time.Minute, TicketTTL: time.Minute, DefaultMaxDocuments: 10}
 	users := sqlite.NewUserRepo(db)
+	sessions := memstore.NewSessionStore(clock, time.Hour)
 	auth := &app.AuthService{
 		Users:    users,
 		Hasher:   crypto.NewPasswordHasher(params),
 		Keys:     crypto.NewKeyManager(params),
-		Sessions: memstore.NewSessionStore(clock, time.Hour),
+		Sessions: sessions,
 		Clock:    clock,
 		Config:   app.AuthConfig{SessionMaxAge: time.Hour},
 	}
@@ -103,8 +107,17 @@ func newServer(t *testing.T) *httptest.Server {
 	if err := auth.EnsureAdmin(t.Context(), adminNick, adminPassword); err != nil {
 		t.Fatal(err)
 	}
+	conversions := app.NewConversionService(docs, sqlite.NewConversionRepo(db), sessions, conversion.Engine{})
+	done := make(chan error, 1)
+	go func() { done <- conversions.Run(t.Context()) }()
+	t.Cleanup(func() {
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	})
 	h := httpapi.NewHandler(httpapi.Deps{
-		Auth: auth, Docs: docs,
+		Conversions: conversions,
+		Auth:        auth, Docs: docs,
 		Admin:   &app.AdminService{Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock},
 		Uploads: &app.UploadService{Documents: docs, Clock: clock, Limits: limits},
 		Ready:   docsRepo.Ping,

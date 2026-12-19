@@ -20,6 +20,7 @@ import (
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/blobstore"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/compress"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/conversion"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/crypto"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/httpapi"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/memstore"
@@ -29,6 +30,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "convert" {
+		os.Exit(conversion.RunCodec(os.Args[2], os.Stdin, os.Stdout))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck())
 	}
@@ -224,6 +228,16 @@ func run(log *slog.Logger) error {
 		Users:      users,
 	}
 	uploads := &app.UploadService{Documents: docs, Clock: clock, Limits: limits}
+	office := strings.TrimSuffix(os.Getenv("FILEBOX_GOTENBERG_URL"), "/")
+	switch office {
+	case "", "http://gotenberg:3000", "http://127.0.0.1:3000", "http://localhost:3000":
+	default:
+		return errors.New("FILEBOX_GOTENBERG_URL must point to the local Gotenberg service on port 3000")
+	}
+	conversions := app.NewConversionService(docs, sqlite.NewConversionRepo(db), sessions, conversion.Engine{OfficeURL: office})
+	if err := conversions.Recover(ctx); err != nil {
+		return fmt.Errorf("recover conversions: %w", err)
+	}
 	admin := &app.AdminService{Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock}
 
 	switch {
@@ -241,7 +255,7 @@ func run(log *slog.Logger) error {
 
 	rateLimiter := ratelimit.New(rl)
 	handler := rateLimiter.Middleware(httpapi.NewHandler(httpapi.Deps{
-		Auth: auth, Docs: docs, Uploads: uploads, Admin: admin,
+		Auth: auth, Docs: docs, Uploads: uploads, Admin: admin, Conversions: conversions,
 		Ready:       docsRepo.Ping,
 		CORSOrigins: origins,
 		Logger:      log,
@@ -265,6 +279,18 @@ func run(log *slog.Logger) error {
 	}()
 
 	errc := make(chan error, 1)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		if err := conversions.Run(ctx); err != nil && ctx.Err() == nil {
+			log.Error("conversion worker failed", "err", err)
+			stop()
+		}
+	}()
+	defer func() {
+		stop()
+		<-workerDone
+	}()
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("listening", "addr", addr, "data_dir", dataDir)
 

@@ -10,7 +10,7 @@ própria do usuário, que é protegida pela senha dele.
 * Contrato da API (API-first): [`api/openapi.yaml`](api/openapi.yaml)
 * Arquitetura e formato de armazenamento: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
-## Status — v0.3
+## Status — v0.4
 
 | Item | Estado |
 |---|---|
@@ -20,7 +20,7 @@ própria do usuário, que é protegida pela senha dele.
 | Listagem, metadados, download e exclusão de documentos | ✅ |
 | Download com link de uso único (ticket) | ✅ |
 | Isolamento entre usuários (documento de outro usuário responde `404`) | ✅ |
-| Imagem Docker `scratch` (~12 MB) rodando no tvbox | ✅ |
+| Imagem Docker `scratch` para o tvbox | ✅ |
 | Acesso externo via Tailscale Funnel | ✅ |
 | Testes automatizados (adapters, casos de uso e fluxo HTTP) | ✅ |
 | Troca de senha e chave de recuperação (documentos continuam legíveis) — v0.3 | ✅ |
@@ -28,7 +28,7 @@ própria do usuário, que é protegida pela senha dele.
 | Roles user/admin, admin criado no warmup, cadastro por convite, cota por usuário, limite por IP — v0.2 | ✅ |
 | CI/CD (GitHub Actions: testes, release, imagem GHCR, deploy no tvbox) | ✅ |
 | Frontend React: [`filebox-frontend`](https://github.com/KauaMelchioretto/filebox-frontend) | ✅ |
-| Conversão de arquivos entre formatos compatíveis | ⏳ |
+| [Conversão assíncrona](#conversão-de-arquivos) na API | ✅ (DOCX requer Gotenberg local) |
 
 ## Primeiro acesso: conta de administrador
 
@@ -103,6 +103,9 @@ de enviar; backups de banco ocupam ~2–7% do tamanho original.
 | GET / POST | `/v1/documents` | Lista / envia (corpo cru; `Content-Encoding` identity, gzip ou zstd) |
 | GET / DELETE | `/v1/documents/{id}` | Metadados / exclui |
 | GET | `/v1/documents/{id}/content` | Baixa o documento |
+| GET | `/v1/documents/{id}/conversions` | Lista os destinos disponíveis |
+| POST | `/v1/documents/{id}/conversions` | Enfileira uma conversão |
+| GET | `/v1/conversions/{id}` | Consulta o andamento e o ID da cópia |
 | POST | `/v1/documents/{id}/download-ticket` | Cria link de download de uso único |
 | GET | `/v1/downloads/{ticket}` | Baixa pelo ticket (sem header de auth) |
 | POST | `/v1/uploads` | Inicia upload retomável |
@@ -224,22 +227,77 @@ sudo docker run --rm -it -v /home/compsteam/filebox/data:/data alpine:3.20 \
 
 ## Conversão de arquivos
 
-A conversão de documentos está planejada como uma nova funcionalidade da API e do frontend. O
-objetivo é permitir que o usuário escolha um formato de saída compatível com o tipo do arquivo
-original e receba uma cópia convertida sem substituir ou excluir o documento armazenado.
+O Filebox cria uma cópia cifrada na conta do usuário e preserva o original. A API usa a extensão,
+o tamanho e os conversores habilitados para listar os destinos. O worker valida o conteúdo.
 
-O escopo inicial inclui:
+| Origem | Destino | Entrada máxima | Comportamento |
+|---|---|---|---|
+| CSV | XLSX | 2 MiB | Vírgula ou ponto e vírgula. Até 200 mil células de texto, inclusive fórmulas e zeros à esquerda. |
+| DOCX | PDF | 4 MiB | Requer o serviço local abaixo. Até 1.024 entradas ZIP e 24 MiB descompactados. |
+| JPEG ou JPG | PNG | 6 MiB | Até 4 milhões de pixels e 8.192 por lado. |
+| PNG | JPEG | 6 MiB | Mesmos limites. Fundo branco para transparência. |
+| TXT | MD | 2 MiB | Preserva quebras de linha e escapa marcação. |
+| MD | HTML | 256 KiB | CommonMark em uma página HTML, com HTML bruto desabilitado. |
+| HTML | MD | 256 KiB | Converte a estrutura do texto. Estilos e scripts não são preservados. |
 
-* seleção do formato de saída pelo cliente;
-* validação da combinação entre formato de origem e formato solicitado;
-* geração do arquivo convertido em processamento isolado;
-* disponibilização da cópia convertida para download;
-* preservação do documento original;
-* resposta clara para formatos não suportados ou falhas de conversão.
+Use UTF-8 para texto e CSV. A saída deve caber em 16 MiB, no limite de upload e na cota da
+conta. O processamento aceita até oito pedidos em andamento e executa um por vez, por até
+60 segundos. O histórico fica disponível por 24 horas. A cópia permanece até ser excluída.
 
-Os formatos suportados, o contrato HTTP, o mecanismo de conversão e os limites de tamanho serão
-definidos durante a implementação. Os detalhes iniciais estão acompanhados pela
-[#4](https://github.com/KauaMelchioretto/filebox-backend/issues/4).
+Exemplo com `curl` e `jq`, usando um Markdown já enviado, seu ID em `ID` e a sessão em `TOKEN`.
+
+```sh
+api=http://localhost:8080/v1
+auth="Authorization: Bearer $TOKEN"
+url="$api/documents/$ID/conversions"
+curl -fsS -H "$auth" "$url"                       # {"targets":["html"]}
+job=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"target_format":"html"}' "$url" | jq -er .id)
+while true; do
+  state=$(curl -fsS -H "$auth" "$api/conversions/$job") || exit 1
+  case $(echo "$state" | jq -r .status) in
+    queued|running) sleep 1 ;;
+    succeeded) output=$(echo "$state" | jq -er .output_document_id); break ;;
+    *) echo "$state" | jq -r .error_code; exit 1 ;;
+  esac
+done
+curl -fsS -H "$auth" "$api/documents/$output/content" -o copia.html
+```
+
+O POST retorna `202`. Destino incompatível retorna `422`, entrada grande demais `413` e fila
+cheia `429`. Consulte os códigos de falha no [OpenAPI](api/openapi.yaml). A autorização do
+pedido vale por dois minutos e exige a sessão original ativa. Logout, expiração ou reinício
+podem encerrar o pedido com `authorization_expired`. Nesse caso, faça login e envie outro pedido.
+
+### DOCX para PDF no TX9
+
+O [TX9 P281](https://github.com/rbeninca/tvbox/blob/main/docs/hardware.md) tem 1 GB de RAM e
+8 GB de eMMC. Para evitar o custo do LibreOffice nas instalações que não usam DOCX, a API
+só oferece PDF quando configurada com o [Gotenberg para ARM64](https://gotenberg.dev/docs/getting-started/installation).
+O [arquivo Compose adicional](deploy/docker-compose.office.yml) configura a URL interna
+`FILEBOX_GOTENBERG_URL=http://gotenberg:3000`. Use os dois arquivos na pasta `deploy`
+com `docker compose -f docker-compose.yml -f docker-compose.office.yml up -d`.
+Em desenvolvimento com API fora do Docker, a URL também aceita `http://127.0.0.1:3000`.
+
+O serviço recebe o DOCX em claro pela rede interna, com nome fixo, sem token e sem acesso ao
+volume de documentos. Usa diretórios temporários em memória e um limite de 288 MiB. Verifique
+o espaço da imagem, a memória e o layout de documentos representativos no aparelho antes de
+habilitá-lo em produção. Fontes ausentes podem alterar a paginação.
+
+### Medição no aparelho
+
+Execute os dois comandos na mesma máquina ARM64 com o Go do projeto e Python 3.11 ou superior.
+O benchmark usa uma instância temporária e credenciais de teste.
+
+```sh
+python3 scripts/benchmark_http.py --concurrency 1 4
+python3 scripts/benchmark_http.py --concurrency 1 4 --conversions
+```
+
+Compare os p95 de listagem, download e upload. A segunda execução mantém dois pedidos de
+CSV para XLSX em circulação e informa os p95 da espera e da execução. No Linux, o script
+amostra a soma do RSS da API e de seus processos de conversão a cada 50 ms, que pode contar
+páginas compartilhadas duas vezes. O serviço de DOCX exige medição separada.
 
 ## Limitações conhecidas
 
@@ -259,7 +317,7 @@ definidos durante a implementação. Os detalhes iniciais estão acompanhados pe
 - [ ] golangci-lint e cobertura mínima no CI
       ([#6](https://github.com/KauaMelchioretto/filebox-backend/issues/6)).
 - [x] **Controle de cadastro:** convites emitidos pelo admin.
-- [ ] Conversão de arquivos entre formatos compatíveis
+- [x] API de conversão de arquivos entre formatos compatíveis
       ([#4](https://github.com/KauaMelchioretto/filebox-backend/issues/4)).
 
 **Segurança e dados**

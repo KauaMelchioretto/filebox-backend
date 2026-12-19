@@ -129,6 +129,13 @@ func (s *DocumentService) prepare(in UploadInput) (UploadInput, error) {
 // upload runs the store pipeline. expectSHA is evaluated once the body has been read to EOF,
 // which lets a resumable upload change the expected checksum at Complete.
 func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in UploadInput, body io.Reader, expectSHA func() string) (domain.DocumentView, error) {
+	return s.store(ctx, sess, in, body, expectSHA, domain.NewID(), s.Docs.Create)
+}
+
+type createDocument func(context.Context, domain.Document) error
+
+// store lets a conversion commit its job and document in one transaction.
+func (s *DocumentService) store(ctx context.Context, sess domain.Session, in UploadInput, body io.Reader, expectSHA func() string, id string, create createDocument) (domain.DocumentView, error) {
 	in, err := s.prepare(in)
 	if err != nil {
 		return domain.DocumentView{}, err
@@ -144,7 +151,6 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 		return domain.DocumentView{}, err
 	}
 
-	id := domain.NewID()
 	bw, err := s.Blobs.Create(ctx, id)
 	if err != nil {
 		return domain.DocumentView{}, fmt.Errorf("create blob: %w", err)
@@ -216,7 +222,7 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 		StoredSize:     sink.n,
 		CreatedAt:      clockNow(s.Clock),
 	}
-	if v, ok, err := s.createDeduplicated(ctx, doc, meta); err != nil || ok {
+	if v, ok, err := s.createDeduplicated(ctx, doc, meta, create); err != nil || ok {
 		return v, err // on success the deferred Abort discards the new blob
 	}
 
@@ -224,7 +230,7 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 		return domain.DocumentView{}, fmt.Errorf("commit blob: %w", err)
 	}
 	committed = true
-	if err := s.Docs.Create(ctx, doc); err != nil {
+	if err := create(ctx, doc); err != nil {
 		err = fmt.Errorf("create document: %w", err)
 		if derr := s.Blobs.Delete(context.WithoutCancel(ctx), id); derr != nil {
 			err = errors.Join(err, fmt.Errorf("delete orphan blob %s: %w", id, derr))
@@ -238,7 +244,7 @@ func (s *DocumentService) upload(ctx context.Context, sess domain.Session, in Up
 // owner with the same dedup key, if there is one. ok is false when there is none or it
 // vanished meanwhile (the repository refuses a reference to a blob nobody holds any more):
 // the caller then commits its own blob.
-func (s *DocumentService) createDeduplicated(ctx context.Context, doc domain.Document, meta domain.DocumentMeta) (domain.DocumentView, bool, error) {
+func (s *DocumentService) createDeduplicated(ctx context.Context, doc domain.Document, meta domain.DocumentMeta, create createDocument) (domain.DocumentView, bool, error) {
 	existing, err := s.Docs.FindByDedupKey(ctx, doc.OwnerID, doc.DedupKey)
 	if errors.Is(err, domain.ErrNotFound) {
 		return domain.DocumentView{}, false, nil
@@ -249,7 +255,7 @@ func (s *DocumentService) createDeduplicated(ctx context.Context, doc domain.Doc
 	doc.BlobID = existing.StorageID()
 	doc.CompressedSize = existing.CompressedSize // the shared blob's stream, as served
 	doc.StoredSize = existing.StoredSize
-	err = s.Docs.Create(ctx, doc)
+	err = create(ctx, doc)
 	if errors.Is(err, domain.ErrNotFound) {
 		return domain.DocumentView{}, false, nil
 	}

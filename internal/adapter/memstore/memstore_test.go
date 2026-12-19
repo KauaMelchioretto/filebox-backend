@@ -35,6 +35,34 @@ func allZero(b []byte) bool {
 	return true
 }
 
+func TestGrantDoesNotExtendSession(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		c := newClock()
+		st := NewSessionStore(c, time.Minute)
+		token, err := st.Create(domain.Session{UserID: "a", DEK: []byte{42}, ExpiresAt: c.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		grant := st.Grant(token)
+		c.Advance(40 * time.Second)
+		sess, err := grant()
+		if err != nil || sess.DEK[0] != 42 {
+			t.Fatal(err)
+		}
+		if revoke {
+			st.DeleteUser("a", "")
+		} else {
+			c.Advance(30 * time.Second)
+		}
+		if _, err := grant(); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatal(err)
+		}
+		if sess.DEK[0] != 42 {
+			t.Fatal("grant did not own its DEK copy")
+		}
+	}
+}
+
 func TestSessionStore(t *testing.T) {
 	const idle = 10 * time.Minute
 	tests := []struct {

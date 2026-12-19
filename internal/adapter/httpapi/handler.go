@@ -22,10 +22,11 @@ const maxJSONBody = 1 << 20
 
 // Deps are the use cases and settings the handler needs.
 type Deps struct {
-	Auth    *app.AuthService
-	Docs    *app.DocumentService
-	Uploads *app.UploadService
-	Admin   *app.AdminService
+	Auth        *app.AuthService
+	Docs        *app.DocumentService
+	Uploads     *app.UploadService
+	Conversions *app.ConversionService
+	Admin       *app.AdminService
 	// Ready reports readiness (database reachable); nil means always ready.
 	Ready       func(ctx context.Context) error
 	CORSOrigins []string // allowed origins; "*" allows any
@@ -64,6 +65,9 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("DELETE /v1/documents/{id}", s.auth(s.deleteDoc))
 	mux.HandleFunc("GET /v1/documents/{id}/content", s.auth(s.content))
 	mux.HandleFunc("POST /v1/documents/{id}/download-ticket", s.auth(s.ticket))
+	mux.HandleFunc("GET /v1/documents/{id}/conversions", s.auth(s.conversionTargets))
+	mux.HandleFunc("POST /v1/documents/{id}/conversions", s.auth(s.createConversion))
+	mux.HandleFunc("GET /v1/conversions/{id}", s.auth(s.getConversion))
 	mux.HandleFunc("GET /v1/downloads/{ticket}", s.downloadTicket)
 
 	mux.HandleFunc("POST /v1/admin/invites", s.auth(s.createInvite))
@@ -110,7 +114,7 @@ func (s *server) cors(next http.Handler) http.Handler {
 			h := w.Header()
 			h.Add("Vary", "Origin")
 			h.Set("Access-Control-Allow-Origin", origin)
-			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Encoding, Content-Length, X-Content-SHA256, Retry-After")
+			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Encoding, Content-Length, X-Content-SHA256, Retry-After, Location")
 			if r.Method == http.MethodOptions {
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Encoding, X-Content-SHA256, X-Chunk-SHA256")
@@ -627,6 +631,10 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		}
 	case errors.Is(err, domain.ErrTooManyUploads):
 		status, code = http.StatusTooManyRequests, "too_many_uploads"
+	case errors.Is(err, domain.ErrConversionQueueFull):
+		status, code = http.StatusTooManyRequests, "conversion_queue_full"
+	case errors.Is(err, domain.ErrUnsupportedConversion):
+		status, code = http.StatusUnprocessableEntity, "unsupported_conversion"
 	case errors.Is(err, domain.ErrInsufficientStorage):
 		status, code = http.StatusInsufficientStorage, "insufficient_storage"
 	case errors.Is(err, domain.ErrQuotaExceeded):
