@@ -61,6 +61,8 @@ func spreadsheet(data []byte, dst io.Writer) error {
 	r := csv.NewReader(bytes.NewReader(data))
 	r.Comma = rune(delim)
 	r.ReuseRecord = true
+	// Exports reais costumam ter linhas com quantidades diferentes de campos.
+	r.FieldsPerRecord = -1
 
 	z := zip.NewWriter(dst)
 	for _, part := range workbookParts {

@@ -914,5 +914,7 @@ components:
             - insufficient_storage
             - quota_exceeded
             - too_many_uploads
+            - conversion_queue_full
+            - unsupported_conversion
             - not_ready
             - internal

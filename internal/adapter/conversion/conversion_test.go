@@ -94,7 +94,11 @@ func TestSpreadsheet(t *testing.T) {
 	if strings.Count(xml, `t="inlineStr"`) != 4 || !strings.Contains(xml, ">001<") || !strings.Contains(xml, "=2+3 &amp; &lt;x&gt;") || strings.Contains(xml, "<f>") {
 		t.Fatal(xml)
 	}
-	if err := convertNative("csv", []byte("a,b\n1,2\n3"), io.Discard); !errors.Is(err, domain.ErrInvalidInput) {
+	// Linhas com quantidades diferentes de campos são comuns em exports reais.
+	if err := convertNative("csv", []byte("a,b,c\n1,2\n3"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := convertNative("csv", []byte("a,b\n1,\"2\n"), io.Discard); !errors.Is(err, domain.ErrInvalidInput) {
 		t.Fatal(err)
 	}
 }

@@ -280,10 +280,12 @@ func run(log *slog.Logger) error {
 
 	errc := make(chan error, 1)
 	workerDone := make(chan struct{})
+	var workerErr error
 	go func() {
 		defer close(workerDone)
 		if err := conversions.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Error("conversion worker failed", "err", err)
+			workerErr = fmt.Errorf("conversion worker: %w", err)
 			stop()
 		}
 	}()
@@ -305,5 +307,8 @@ func run(log *slog.Logger) error {
 	if err := srv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	return nil
+	stop()
+	<-workerDone
+	// Falha do worker encerra o processo com erro para o supervisor religar.
+	return workerErr
 }
