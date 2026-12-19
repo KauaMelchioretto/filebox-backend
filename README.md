@@ -268,3 +268,30 @@ definidos durante a implementação. Os detalhes iniciais estão acompanhados pe
 Commits seguem [Conventional Commits](https://www.conventionalcommits.org/)
 (`feat`, `fix`, `docs`, `test`, `refactor`, `build`, `ci`, `chore`), e o desenvolvimento é guiado por
 testes (TDD).
+
+### Skills para agentes de IA
+
+O [guia do repositório](AGENTS.MD) explica como navegar no código, fazer alterações e validar o
+trabalho. Se o seu harness exigir outro nome para a descoberta automática, peça ao agente para ler
+`AGENTS.MD` ao iniciar a tarefa.
+
+As skills `golang-*` de `samber/cc-skills-golang` são guias opcionais para implementar e revisar código
+Go com critérios consistentes. O conjunto atual cobre organização e estilo, interfaces e tratamento
+de erros, testes e depuração, concorrência, segurança, desempenho, banco de dados e CI. Também oferece
+referências sobre bibliotecas e ferramentas Go para tarefas que as envolvam. Carregue as skills
+relacionadas à tarefa e siga as decisões registradas no projeto. Para revisar uploads, por exemplo,
+consulte `golang-concurrency`, `golang-context` e `golang-testing`. A lista completa está no
+[skills-lock.json](skills-lock.json).
+
+Para restaurar as skills de um clone ou worktree novo, tenha Git e Node.js 22.20 ou superior com `npx`. Execute na raiz do repositório.
+
+```sh
+npx --yes skills@1.11.0 install --frozen-lockfile
+```
+
+O comando instala as versões registradas no lockfile em `.agents/skills/` e cria os vínculos para os
+agentes detectados. Para selecionar um agente explicitamente, acrescente `--agent` com o identificador
+do harness, por exemplo `--agent claude-code`. Em um harness sem descoberta de skills, abra
+`.agents/skills/<nome-da-skill>/SKILL.md` sob demanda. O modo `--frozen-lockfile` exige que o conteúdo
+corresponda ao lockfile e mantém o arquivo intacto. Versione o lockfile e mantenha o conteúdo instalado
+localmente. [Referência da Skills CLI](https://github.com/vercel-labs/skills/blob/main/docs/commands.md#skills-install)
