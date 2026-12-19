@@ -130,6 +130,24 @@ go test ./...                                     # testes
 | `FILEBOX_MIN_FREE_BYTES` | 512 MiB (em bytes) |
 | `FILEBOX_ARGON2_MEMORY_KIB` | 65536 |
 
+### Benchmark HTTP local
+
+Com Go e Python 3.9 ou superior, execute na raiz do repositório.
+
+```sh
+python scripts/benchmark_http.py --concurrency 1 4 16 --rounds 3 --payload-mib 1
+```
+
+O script compila e inicia uma instância em loopback com banco e arquivos temporários. Mede listagem
+de 10 documentos, upload direto e download. Por padrão, cada rodada faz 800 listagens e 64 operações
+de cada tipo de transferência. A tabela mostra a mediana entre rodadas dos percentis p50 e p95,
+requisições por segundo e MiB/s para transferências. Consulte `--help` para ajustar a quantidade de
+requisições por rodada.
+
+O cliente e o servidor dividem a mesma máquina. O limite por IP fica desativado nessa instância e o
+teste usa os endpoints HTTP reais. Para medir o TV box, rode o benchmark no próprio dispositivo com o
+mesmo volume de dados. O teste local não inclui a rede externa nem o Tailscale Funnel.
+
 ## Deploy no tvbox (Docker)
 
 O tvbox não tem Go nem memória para compilar, então o binário é compilado no PC e a imagem é
