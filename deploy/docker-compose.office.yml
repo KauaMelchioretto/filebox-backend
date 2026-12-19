@@ -1,0 +1,44 @@
+# Optional overlay. The office service has no published ports or access to /data.
+services:
+  filebox:
+    environment:
+      FILEBOX_GOTENBERG_URL: http://gotenberg:3000
+    networks: [default, office]
+    depends_on:
+      - gotenberg
+  gotenberg:
+    image: gotenberg/gotenberg:9-libreoffice
+    restart: unless-stopped
+    networks: [office]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 288m
+    memswap_limit: 288m
+    cpus: 1.0
+    pids_limit: 96
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /home/gotenberg:size=8m,uid=1001,gid=1001,mode=0700
+    environment:
+      API_TIMEOUT: 50s
+      API_BODY_LIMIT: 5MB
+      API_DISABLE_DOWNLOAD_FROM: "true"
+      LIBREOFFICE_DENY_PRIVATE_IPS: "true"
+      LIBREOFFICE_DENY_PUBLIC_IPS: "true"
+      LIBREOFFICE_ENABLE_MACROS: "false"
+      LIBREOFFICE_AUTO_START: "false"
+      LIBREOFFICE_IDLE_SHUTDOWN_TIMEOUT: 20s
+      LIBREOFFICE_RESTART_AFTER: "1"
+      LIBREOFFICE_MAX_MEMORY: 160MB
+      LIBREOFFICE_MAX_QUEUE_SIZE: "1"
+      LOG_LEVEL: error
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "2"
+networks:
+  office:
+    internal: true

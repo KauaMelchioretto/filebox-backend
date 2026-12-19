@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Filebox API
-  version: 0.3.0
+  version: 0.4.0
   summary: Encrypted, compressed personal document storage designed for low-end ARM boxes.
   description: |
     Filebox stores documents per user. Every document is compressed (zstd) and then
@@ -26,6 +26,8 @@ tags:
   - name: health
   - name: auth
   - name: documents
+  - name: conversions
+    description: Create and monitor encrypted copies of stored documents.
   - name: uploads
   - name: downloads
   - name: admin
@@ -291,6 +293,89 @@ paths:
         decompresses and sends the original bytes.
       responses:
         "200": { $ref: "#/components/responses/Content" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/documents/{id}/conversions:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags: [conversions]
+      operationId: listConversionTargets
+      summary: Available output formats for this document
+      description: |
+        Based on the extension, original size and configured converters. Returns an
+        empty array for unsupported or oversized files. The worker validates content.
+      responses:
+        "200":
+          description: Supported targets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [targets]
+                properties:
+                  targets:
+                    type: array
+                    items: { $ref: "#/components/schemas/ConversionTarget" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [conversions]
+      operationId: createConversion
+      summary: Queue a new encrypted copy in a compatible format
+      description: |
+        JPEG/JPG to PNG or PNG to JPEG (6 MiB, 4 million pixels, 8192 per side),
+        CSV to XLSX or TXT to MD (2 MiB), MD to HTML or HTML to MD (256 KiB),
+        DOCX to PDF (4 MiB, requires local Gotenberg). Text must be UTF-8.
+        Output is limited to 16 MiB and counts towards upload and storage limits.
+        Keep the session active. Authorization lasts two minutes from submission.
+        A full queue returns 429, oversized input 413 and unsupported pairs 422.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_format]
+              properties:
+                target_format: { $ref: "#/components/schemas/ConversionTarget" }
+      responses:
+        "202":
+          description: Queued for processing.
+          headers:
+            Location:
+              schema: { type: string }
+              description: Relative URL to poll.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Conversion" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+  /v1/conversions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: "#/components/schemas/Id" }
+    get:
+      tags: [conversions]
+      operationId: getConversion
+      summary: Poll an owned conversion
+      description: |
+        Jobs expire after 24 hours. On success use output_document_id with
+        GET /v1/documents/{id}/content or the download ticket endpoint.
+        The converted document survives job expiration.
+      responses:
+        "200":
+          description: Current job state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Conversion" }
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
   /v1/documents/{id}/download-ticket:
@@ -581,6 +666,27 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
   schemas:
+    ConversionTarget:
+      type: string
+      enum: [png, jpeg, xlsx, pdf, md, html]
+    Conversion:
+      type: object
+      required: [id, source_document_id, target_format, status, created_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        source_document_id: { $ref: "#/components/schemas/Id" }
+        target_format: { $ref: "#/components/schemas/ConversionTarget" }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        created_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        output_document_id:
+          $ref: "#/components/schemas/Id"
+          description: Present on success.
+        error_code:
+          type: string
+          description: Present on failure. Submit a new job to retry.
+          enum: [invalid_file, limit_exceeded, authorization_expired, source_not_found, quota_exceeded, insufficient_storage, timeout, converter_unavailable, conversion_failed]
     RecoveryKeyValue:
       type: string
       description: |
@@ -808,5 +914,7 @@ components:
             - insufficient_storage
             - quota_exceeded
             - too_many_uploads
+            - conversion_queue_full
+            - unsupported_conversion
             - not_ready
             - internal

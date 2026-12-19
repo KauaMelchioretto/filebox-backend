@@ -15,6 +15,7 @@ internal/app           use cases + ports (interfaces); streams, never whole file
 internal/adapter/
   crypto               Argon2id password hashing, DEK wrapping, STREAM sealing, metadata sealing
   compress             zstd / gzip (github.com/klauspost/compress)
+  conversion           Go codecs and local Gotenberg client
   sqlite               UserRepository, DocumentRepository (modernc.org/sqlite, pure Go, WAL)
   blobstore            file-system BlobStore with atomic commit and free-space reporting
   memstore             in-memory SessionStore and TicketStore
@@ -92,3 +93,34 @@ Otherwise → unseal → zstd decode → original bytes.
   database row is created only after the rename, so listings never show half-written files.
 * Uploads are refused, or aborted mid-way, when free space would fall below `MinFreeBytes`.
 * Optional per-user quota on stored bytes.
+
+## Asynchronous conversion
+
+The [TX9 P281](https://github.com/rbeninca/tvbox/blob/main/docs/hardware.md) has 1 GB RAM.
+The [conversion API](../api/openapi.yaml) uses one worker in the API process. A bounded
+in-memory channel holds up to eight outstanding jobs including the active job. SQLite
+stores the state, owner, source ID, target extension, timestamps and failure code. The
+extension is visible in the job history. A sweep removes completed jobs after 24 hours.
+
+* A request reserves capacity, persists a queued job and dispatches it with a lookup
+  bound to the session's in-memory token hash. The lookup never refreshes idle time.
+  It is valid for two minutes from submission. The worker checks it before opening
+  the original and again before publishing. Logout or revocation prevents publication.
+* Only a conditional transition from queued to running starts work. A job ID doubles
+  as the new document ID. Repeated delivery of that job has no effect. A separate POST
+  explicitly requests a new copy. One Filebox instance owns each data directory.
+* The worker reads a bounded source through the normal authenticated download path.
+  Go codecs run in a fresh child of the same binary with one Go scheduler thread,
+  a 64 MiB soft memory limit, no inherited application environment and a 60 s deadline.
+  Only the source format and bytes go to the child. The optional
+  [LibreOffice service](../deploy/docker-compose.office.yml) receives a DOCX via
+  [multipart HTTP](https://gotenberg.dev/docs/libreoffice/convert) on an internal network.
+  It runs with a read-only root filesystem, memory-backed scratch space and
+  [outbound restrictions](https://gotenberg.dev/docs/configuration).
+* Output flows through a bounded pipe into the existing quota, compression, sealing
+  and deduplication pipeline. An encoder error fails the pipe even after partial writes.
+  SQLite checks the source and quotas and commits the document and success together.
+  Deleting either document later follows normal blob reference counting.
+* At startup all sessions are gone. Before serving requests, Filebox removes stale
+  parts and unpublished blobs from interrupted running jobs, then marks pending jobs
+  failed with `authorization_expired`. A fresh request requires a new login.
