@@ -130,6 +130,24 @@ go test ./...                                     # testes
 | `FILEBOX_MIN_FREE_BYTES` | 512 MiB (em bytes) |
 | `FILEBOX_ARGON2_MEMORY_KIB` | 65536 |
 
+### Benchmark HTTP local
+
+Com Go e Python 3.9 ou superior, execute na raiz do repositório.
+
+```sh
+python scripts/benchmark_http.py --concurrency 1 4 16 --rounds 3 --payload-mib 1
+```
+
+O script compila e inicia uma instância em loopback com banco e arquivos temporários. Mede listagem
+de 10 documentos, upload direto e download. Por padrão, cada rodada faz 800 listagens e 64 operações
+de cada tipo de transferência. A tabela mostra a mediana entre rodadas dos percentis p50 e p95,
+requisições por segundo e MiB/s para transferências. Consulte `--help` para ajustar a quantidade de
+requisições por rodada.
+
+O cliente e o servidor dividem a mesma máquina. O limite por IP fica desativado nessa instância e o
+teste usa os endpoints HTTP reais. Para medir o TV box, rode o benchmark no próprio dispositivo com o
+mesmo volume de dados. O teste local não inclui a rede externa nem o Tailscale Funnel.
+
 ## Deploy no tvbox (Docker)
 
 O tvbox não tem Go nem memória para compilar, então o binário é compilado no PC e a imagem é
@@ -268,3 +286,30 @@ definidos durante a implementação. Os detalhes iniciais estão acompanhados pe
 Commits seguem [Conventional Commits](https://www.conventionalcommits.org/)
 (`feat`, `fix`, `docs`, `test`, `refactor`, `build`, `ci`, `chore`), e o desenvolvimento é guiado por
 testes (TDD).
+
+### Skills para agentes de IA
+
+O [guia do repositório](AGENTS.MD) explica como navegar no código, fazer alterações e validar o
+trabalho. Se o seu harness exigir outro nome para a descoberta automática, peça ao agente para ler
+`AGENTS.MD` ao iniciar a tarefa.
+
+As skills `golang-*` de `samber/cc-skills-golang` são guias opcionais para implementar e revisar código
+Go com critérios consistentes. O conjunto atual cobre organização e estilo, interfaces e tratamento
+de erros, testes e depuração, concorrência, segurança, desempenho, banco de dados e CI. Também oferece
+referências sobre bibliotecas e ferramentas Go para tarefas que as envolvam. Carregue as skills
+relacionadas à tarefa e siga as decisões registradas no projeto. Para revisar uploads, por exemplo,
+consulte `golang-concurrency`, `golang-context` e `golang-testing`. A lista completa está no
+[skills-lock.json](skills-lock.json).
+
+Para restaurar as skills de um clone ou worktree novo, tenha Git e Node.js 22.20 ou superior com `npx`. Execute na raiz do repositório.
+
+```sh
+npx --yes skills@1.11.0 install --frozen-lockfile
+```
+
+O comando instala as versões registradas no lockfile em `.agents/skills/` e cria os vínculos para os
+agentes detectados. Para selecionar um agente explicitamente, acrescente `--agent` com o identificador
+do harness, por exemplo `--agent claude-code`. Em um harness sem descoberta de skills, abra
+`.agents/skills/<nome-da-skill>/SKILL.md` sob demanda. O modo `--frozen-lockfile` exige que o conteúdo
+corresponda ao lockfile e mantém o arquivo intacto. Versione o lockfile e mantenha o conteúdo instalado
+localmente. [Referência da Skills CLI](https://github.com/vercel-labs/skills/blob/main/docs/commands.md#skills-install)
