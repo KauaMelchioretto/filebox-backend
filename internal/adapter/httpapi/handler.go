@@ -68,6 +68,8 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("GET /v1/documents/{id}/conversions", s.auth(s.conversionTargets))
 	mux.HandleFunc("POST /v1/documents/{id}/conversions", s.auth(s.createConversion))
 	mux.HandleFunc("GET /v1/conversions/{id}", s.auth(s.getConversion))
+	mux.HandleFunc("GET /v1/convert/formats", s.auth(s.conversionFormats))
+	mux.HandleFunc("POST /v1/convert", s.auth(s.convertDirect))
 	mux.HandleFunc("GET /v1/downloads/{ticket}", s.downloadTicket)
 
 	mux.HandleFunc("POST /v1/admin/invites", s.auth(s.createInvite))
@@ -635,6 +637,8 @@ func (s *server) fail(w http.ResponseWriter, err error) {
 		status, code = http.StatusTooManyRequests, "conversion_queue_full"
 	case errors.Is(err, domain.ErrUnsupportedConversion):
 		status, code = http.StatusUnprocessableEntity, "unsupported_conversion"
+	case errors.Is(err, domain.ErrConverterNotConfigured):
+		status, code = http.StatusUnprocessableEntity, converterNotConfigured
 	case errors.Is(err, domain.ErrInsufficientStorage):
 		status, code = http.StatusInsufficientStorage, "insufficient_storage"
 	case errors.Is(err, domain.ErrQuotaExceeded):

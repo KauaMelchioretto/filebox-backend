@@ -6,9 +6,10 @@ import (
 )
 
 var (
-	ErrUnsupportedConversion = errors.New("unsupported conversion")
-	ErrConversionQueueFull   = errors.New("conversion queue full")
-	ErrConverterUnavailable  = errors.New("converter unavailable")
+	ErrUnsupportedConversion  = errors.New("unsupported conversion")
+	ErrConverterNotConfigured = errors.New("converter not configured")
+	ErrConversionQueueFull    = errors.New("conversion queue full")
+	ErrConverterUnavailable   = errors.New("converter unavailable")
 )
 
 // Conversion contains no session credentials or plaintext document metadata.
