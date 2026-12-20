@@ -304,7 +304,9 @@ paths:
       summary: Available output formats for this document
       description: |
         Based on the extension, original size and configured converters. Returns an
-        empty array for unsupported or oversized files. The worker validates content.
+        empty array for unsupported or oversized files. When the converter is not
+        configured, returns an empty array with unavailable_reason. The worker
+        validates content.
       responses:
         "200":
           description: Supported targets.
@@ -317,6 +319,10 @@ paths:
                   targets:
                     type: array
                     items: { $ref: "#/components/schemas/ConversionTarget" }
+                  unavailable_reason:
+                    type: string
+                    enum: [converter_not_configured]
+                    description: Present when the required converter is not configured.
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
     post:
@@ -330,6 +336,8 @@ paths:
         Output is limited to 16 MiB and counts towards upload and storage limits.
         Keep the session active. Authorization lasts two minutes from submission.
         A full queue returns 429, oversized input 413 and unsupported pairs 422.
+        A supported pair whose converter is not configured returns 422 with
+        code converter_not_configured.
       requestBody:
         required: true
         content:
@@ -378,6 +386,82 @@ paths:
               schema: { $ref: "#/components/schemas/Conversion" }
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
+  /v1/convert/formats:
+    get:
+      tags: [conversions]
+      operationId: listConversionFormats
+      summary: List the supported conversion pairs
+      description: |
+        `available` is false when the pair needs a converter that is not configured
+        (DOCX to PDF without Gotenberg). `max_bytes` is the largest accepted input.
+        A `.jpg` file uses the `jpeg` source.
+      responses:
+        "200":
+          description: Supported pairs, sorted by source.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [formats]
+                properties:
+                  formats:
+                    type: array
+                    items:
+                      type: object
+                      required: [source, target, max_bytes, available]
+                      properties:
+                        source: { type: string, example: docx }
+                        target: { type: string, example: pdf }
+                        max_bytes: { type: integer, format: int64 }
+                        available: { type: boolean }
+        "401": { $ref: "#/components/responses/Problem" }
+  /v1/convert:
+    post:
+      tags: [conversions]
+      operationId: convertDirect
+      summary: Convert a file without storing it
+      description: |
+        Converts the request body and returns the result as an attachment. Neither
+        the input nor the output is stored, so the account quota is not used. One
+        conversion runs at a time on the server; a request waits up to 20 seconds
+        for its turn and gets 429 `conversion_queue_full` after that, or at once
+        when two requests are already waiting. Failures after the upload use the
+        same codes as a failed job: `invalid_file` (422), `limit_exceeded` (413),
+        `timeout` (504), `converter_unavailable` (503) and `conversion_failed` (500).
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: Original file name; its extension selects the source format.
+          schema: { type: string, maxLength: 255 }
+        - name: target
+          in: query
+          required: true
+          schema: { type: string, enum: [png, jpeg, xlsx, pdf, md, html] }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Converted file.
+          headers:
+            Content-Disposition:
+              description: Attachment with the converted name, such as `relatorio.pdf`.
+              schema: { type: string }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        "500": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+        "504": { $ref: "#/components/responses/Problem" }
   /v1/documents/{id}/download-ticket:
     parameters:
       - $ref: "#/components/parameters/DocumentId"
@@ -916,5 +1000,11 @@ components:
             - too_many_uploads
             - conversion_queue_full
             - unsupported_conversion
+            - converter_not_configured
+            - invalid_file
+            - limit_exceeded
+            - timeout
+            - converter_unavailable
+            - conversion_failed
             - not_ready
             - internal

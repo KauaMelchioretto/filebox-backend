@@ -1,10 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -48,6 +50,10 @@ var formats = map[string]conversionFormat{
 const (
 	conversionTTL       = 2 * time.Minute
 	maxConversionOutput = 16 << 20
+	// directWait bounds how long a direct conversion waits for the engine.
+	directWait = 20 * time.Second
+	// maxDirectWaiting bounds direct requests holding a body in memory.
+	maxDirectWaiting = 2
 )
 
 type conversionTask struct {
@@ -62,7 +68,10 @@ type ConversionService struct {
 	engine   Converter
 	queue    chan conversionTask
 	slots    chan struct{}
-	timeout  time.Duration
+	// busy serializes engine runs between the worker and direct conversions.
+	busy    chan struct{}
+	direct  chan struct{}
+	timeout time.Duration
 }
 
 func NewConversionService(docs *DocumentService, jobs ConversionRepository, sessions ConversionGrants, engine Converter) *ConversionService {
@@ -71,6 +80,8 @@ func NewConversionService(docs *DocumentService, jobs ConversionRepository, sess
 		docs: docs, jobs: jobs, sessions: sessions, engine: engine,
 		queue:   make(chan conversionTask, capacity),
 		slots:   make(chan struct{}, capacity),
+		busy:    make(chan struct{}, 1),
+		direct:  make(chan struct{}, maxDirectWaiting),
 		timeout: time.Minute,
 	}
 }
@@ -81,8 +92,11 @@ func (s *ConversionService) format(doc domain.DocumentView) (string, conversionF
 		source = "jpeg"
 	}
 	f, ok := formats[source]
-	if !ok || !s.engine.Supports(source) {
+	if !ok {
 		return "", f, domain.ErrUnsupportedConversion
+	}
+	if !s.engine.Supports(source) {
+		return "", f, domain.ErrConverterNotConfigured
 	}
 	if doc.Size < 0 || doc.Size > f.maxInput {
 		return "", f, domain.ErrPayloadTooLarge
@@ -96,6 +110,9 @@ func (s *ConversionService) Targets(ctx context.Context, sess domain.Session, id
 		return nil, err
 	}
 	_, f, err := s.format(doc)
+	if errors.Is(err, domain.ErrConverterNotConfigured) {
+		return []string{}, err
+	}
 	if err != nil {
 		return []string{}, nil
 	}
@@ -108,6 +125,9 @@ func (s *ConversionService) Create(ctx context.Context, sess domain.Session, tok
 		return domain.Conversion{}, err
 	}
 	_, f, err := s.format(doc)
+	if errors.Is(err, domain.ErrConverterNotConfigured) && target != f.target {
+		return domain.Conversion{}, domain.ErrUnsupportedConversion
+	}
 	if err != nil {
 		return domain.Conversion{}, err
 	}
@@ -227,10 +247,117 @@ func (s *ConversionService) readSource(src Content, target string) (string, Uplo
 	if n, err := src.Body.Read(make([]byte, 1)); n != 0 || err != io.EOF {
 		return "", UploadInput{}, nil, domain.ErrCorrupt
 	}
-	name := strings.TrimSuffix(src.Document.Name, path.Ext(src.Document.Name))
-	stem := []rune(name)
-	name = string(stem[:min(len(stem), 254-len(f.target))]) + "." + f.target
+	name := outputName(src.Document.Name, f.target)
 	return source, UploadInput{Name: name, MimeType: f.mime, Size: -1}, data, nil
+}
+
+func outputName(name, target string) string {
+	stem := []rune(strings.TrimSuffix(name, path.Ext(name)))
+	return string(stem[:min(len(stem), 254-len(target))]) + "." + target
+}
+
+func (s *ConversionService) acquire(ctx context.Context) error {
+	select {
+	case s.busy <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ConversionFormat is a supported pair. Available is false when the pair
+// needs a converter that is not configured.
+type ConversionFormat struct {
+	Source, Target string
+	MaxBytes       int64
+	Available      bool
+}
+
+func (s *ConversionService) Formats() []ConversionFormat {
+	out := make([]ConversionFormat, 0, len(formats))
+	for source, f := range formats {
+		out = append(out, ConversionFormat{source, f.target, f.maxInput, s.engine.Supports(source)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Source < out[j].Source })
+	return out
+}
+
+// ConversionFailedError carries the same codes as a failed job.
+type ConversionFailedError struct {
+	Code string
+	Err  error
+}
+
+func (e *ConversionFailedError) Error() string { return "conversion failed: " + e.Code }
+func (e *ConversionFailedError) Unwrap() error { return e.Err }
+
+type DirectConversion struct {
+	Name, MimeType string
+	Data           []byte
+}
+
+// ConvertDirect converts a file sent in the request and returns the result.
+// Neither the input nor the output is stored or logged. size is the declared
+// length, or -1 when unknown.
+func (s *ConversionService) ConvertDirect(ctx context.Context, name, target string, size int64, body io.Reader) (DirectConversion, error) {
+	if err := domain.ValidateFileName(name); err != nil {
+		return DirectConversion{}, err
+	}
+	source, f, err := s.format(domain.DocumentView{Name: name, Size: max(size, 0)})
+	if errors.Is(err, domain.ErrConverterNotConfigured) && target != f.target {
+		return DirectConversion{}, domain.ErrUnsupportedConversion
+	}
+	if err != nil {
+		return DirectConversion{}, err
+	}
+	if target != f.target {
+		return DirectConversion{}, domain.ErrUnsupportedConversion
+	}
+	select {
+	case s.direct <- struct{}{}:
+		defer func() { <-s.direct }()
+	default:
+		return DirectConversion{}, domain.ErrConversionQueueFull
+	}
+	data, err := io.ReadAll(io.LimitReader(body, f.maxInput+1))
+	defer clear(data)
+	if err != nil {
+		return DirectConversion{}, err
+	}
+	if int64(len(data)) > f.maxInput {
+		return DirectConversion{}, domain.ErrPayloadTooLarge
+	}
+	if len(data) == 0 {
+		return DirectConversion{}, &ConversionFailedError{"invalid_file", domain.ErrInvalidInput}
+	}
+	wait, stop := context.WithTimeout(ctx, directWait)
+	err = s.acquire(wait)
+	stop()
+	if err != nil {
+		if ctx.Err() != nil {
+			return DirectConversion{}, ctx.Err()
+		}
+		return DirectConversion{}, domain.ErrConversionQueueFull
+	}
+	defer func() { <-s.busy }()
+	run, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	var out bytes.Buffer
+	dst := &conversionWriter{w: &out, left: maxConversionOutput}
+	err = s.engine.Convert(run, source, data, dst)
+	if dst.err != nil {
+		err = dst.err
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return DirectConversion{}, ctx.Err()
+		}
+		if run.Err() != nil {
+			err = run.Err()
+		}
+		return DirectConversion{}, &ConversionFailedError{conversionCode(err), err}
+	}
+	return DirectConversion{outputName(name, f.target), f.mime, out.Bytes()}, nil
 }
 
 func (s *ConversionService) convert(ctx context.Context, t conversionTask) error {
@@ -269,7 +396,11 @@ func (s *ConversionService) convert(ctx context.Context, t conversionTask) error
 	go func() {
 		defer close(done)
 		dst := &conversionWriter{w: pw, left: maxConversionOutput}
-		err := s.engine.Convert(run, source, data, dst)
+		err := s.acquire(run)
+		if err == nil {
+			err = s.engine.Convert(run, source, data, dst)
+			<-s.busy
+		}
 		if dst.err != nil {
 			err = dst.err
 		}
@@ -318,7 +449,7 @@ func conversionCode(err error) string {
 		return "limit_exceeded"
 	case errors.Is(err, domain.ErrInvalidInput), errors.Is(err, domain.ErrCorrupt):
 		return "invalid_file"
-	case errors.Is(err, domain.ErrConverterUnavailable):
+	case errors.Is(err, domain.ErrConverterUnavailable), errors.Is(err, domain.ErrConverterNotConfigured):
 		return "converter_unavailable"
 	default:
 		return "conversion_failed"

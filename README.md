@@ -269,6 +269,20 @@ cheia `429`. Consulte os códigos de falha no [OpenAPI](api/openapi.yaml). A aut
 pedido vale por dois minutos e exige a sessão original ativa. Logout, expiração ou reinício
 podem encerrar o pedido com `authorization_expired`. Nesse caso, faça login e envie outro pedido.
 
+### Conversão avulsa
+
+`POST /v1/convert?name=relatorio.docx&target=pdf` converte o corpo da requisição e devolve o
+arquivo convertido na resposta, sem gravar o original nem a cópia e sem usar a cota. Os pares
+e limites são os da tabela; `GET /v1/convert/formats` lista os pares e informa em `available`
+se o conversor está configurado. O servidor converte um arquivo por vez, dividindo a vez com
+os pedidos da fila. Uma requisição espera até 20 segundos, com no máximo duas aguardando;
+depois disso recebe `429`. As falhas usam os códigos dos pedidos (`invalid_file`, `timeout`…).
+
+```sh
+curl -fsS -H "$auth" --data-binary @notas.md \
+  "$api/convert?name=notas.md&target=html" -o notas.html
+```
+
 ### DOCX para PDF no TX9
 
 O [TX9 P281](https://github.com/rbeninca/tvbox/blob/main/docs/hardware.md) tem 1 GB de RAM e
@@ -278,6 +292,9 @@ O [arquivo Compose adicional](deploy/docker-compose.office.yml) configura a URL 
 `FILEBOX_GOTENBERG_URL=http://gotenberg:3000`. Use os dois arquivos na pasta `deploy`
 com `docker compose -f docker-compose.yml -f docker-compose.office.yml up -d`.
 Em desenvolvimento com API fora do Docker, a URL também aceita `http://127.0.0.1:3000`.
+Sem essa configuração, o GET de destinos de um DOCX retorna
+`{"targets":[],"unavailable_reason":"converter_not_configured"}`. Um POST para PDF
+retorna `422` com o código `converter_not_configured`.
 
 O serviço recebe o DOCX em claro pela rede interna, com nome fixo, sem token e sem acesso ao
 volume de documentos. Usa diretórios temporários em memória e um limite de 288 MiB. Verifique
