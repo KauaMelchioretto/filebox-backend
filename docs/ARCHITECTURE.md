@@ -117,6 +117,9 @@ extension is visible in the job history. A sweep removes completed jobs after 24
   [multipart HTTP](https://gotenberg.dev/docs/libreoffice/convert) on an internal network.
   It runs with a read-only root filesystem, memory-backed scratch space and
   [outbound restrictions](https://gotenberg.dev/docs/configuration).
+  If the DOCX embeds objects, a codec child first replaces OLE screenshots with PNG
+  in the copy that is sent. If that step fails, takes over 30 s or meets markup past
+  its limits, the original is sent.
 * Output flows through a bounded pipe into the existing quota, compression, sealing
   and deduplication pipeline. An encoder error fails the pipe even after partial writes.
   SQLite checks the source and quotas and commits the document and success together.

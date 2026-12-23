@@ -25,6 +25,10 @@ func (e Engine) Convert(ctx context.Context, source string, data []byte, dst io.
 	if source == "docx" {
 		return e.pdf(ctx, data, dst)
 	}
+	return runCodec(ctx, source, data, dst)
+}
+
+func runCodec(ctx context.Context, source string, data []byte, dst io.Writer) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return domain.ErrConverterUnavailable
