@@ -20,6 +20,9 @@ func convertNative(source string, data []byte, dst io.Writer) error {
 	if source == "png" || source == "jpeg" {
 		return convertImage(source, data, dst)
 	}
+	if source == "docx" {
+		return prepareDOCX(data, dst)
+	}
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	if !utf8.Valid(data) || bytes.IndexFunc(data, func(r rune) bool {
 		return r < 32 && r != '\t' && r != '\r' && r != '\n'

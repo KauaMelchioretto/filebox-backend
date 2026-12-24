@@ -301,6 +301,12 @@ volume de documentos. Usa diretórios temporários em memória e um limite de 28
 o espaço da imagem, a memória e o layout de documentos representativos no aparelho antes de
 habilitá-lo em produção. Fontes ausentes podem alterar a paginação.
 
+Capturas de tela coladas como objeto OLE ficam no DOCX sem compressão e em duplicidade, e o
+LibreOffice pode passar do limite de memória ao abri-las. Antes do envio, a API troca esses
+bitmaps por PNG na cópia enviada ao conversor, sem alterar o documento armazenado. Imagens
+comuns e outros objetos, como planilhas incorporadas, seguem sem mudança. Se ainda assim
+faltar memória, o pedido falha com `limit_exceeded`.
+
 ### Medição no aparelho
 
 Execute os dois comandos na mesma máquina ARM64 com o Go do projeto e Python 3.11 ou superior.

@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
@@ -25,7 +26,7 @@ func checkDOCX(data []byte) error {
 	if len(archive.File) > 1024 {
 		return domain.ErrPayloadTooLarge
 	}
-	left := uint64(24 << 20)
+	left := uint64(maxDOCXExpanded)
 	seen := make(map[string]bool)
 	for _, f := range archive.File {
 		name := f.Name
@@ -80,12 +81,28 @@ func checkPart(f *zip.File) error {
 	return nil
 }
 
+// prepareTimeout leaves time in the job for LibreOffice.
+const prepareTimeout = 30 * time.Second
+
 func (e Engine) pdf(ctx context.Context, data []byte, dst io.Writer) error {
 	if e.OfficeURL == "" {
 		return domain.ErrConverterUnavailable
 	}
 	if err := checkDOCX(data); err != nil {
 		return err
+	}
+	if hasEmbeddings(data) {
+		// Best effort. On failure the original still goes to the converter.
+		var prepared bytes.Buffer
+		limit, cancel := context.WithTimeout(ctx, prepareTimeout)
+		err := runCodec(limit, "docx", data, &prepared)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && prepared.Len() > 0 {
+			data = prepared.Bytes()
+		}
 	}
 	// A constant part name keeps the original filename out of service logs.
 	var body bytes.Buffer
@@ -115,9 +132,10 @@ func (e Engine) pdf(ctx context.Context, data []byte, dst io.Writer) error {
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+	case http.StatusBadRequest:
 		return domain.ErrInvalidInput
-	case http.StatusRequestEntityTooLarge:
+	// Gotenberg answers 422 when LibreOffice exceeds its memory limit.
+	case http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
 		return domain.ErrPayloadTooLarge
 	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
 		return context.DeadlineExceeded
