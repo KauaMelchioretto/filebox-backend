@@ -81,14 +81,26 @@ func TestSheetWaitLimitsAndName(t *testing.T) {
 	for range cap(s.direct) {
 		s.direct <- struct{}{}
 	}
-	if _, err := s.Create(ctx, aliceSession, "token", doc.ID, "csv", new(2)); !errors.Is(err, domain.ErrConversionQueueFull) {
-		t.Fatal(err)
-	}
 	if _, err := s.FileSheets(ctx, "x.xlsx", 1, strings.NewReader("x")); !errors.Is(err, domain.ErrConversionQueueFull) {
 		t.Fatal(err)
 	}
-	if engine.calls != 0 || len(s.queue) != 0 {
-		t.Fatal(engine.calls)
+	// Slow uploads to the direct conversion do not keep stored documents out of the queue.
+	if _, err := s.Create(ctx, aliceSession, "token", doc.ID, "csv", new(2)); err != nil || engine.calls != 1 {
+		t.Fatal(err, engine.calls)
+	}
+	// With the engine out of reach an explicit choice still queues, and the worker checks it.
+	// Without one there is nothing to queue yet.
+	for range cap(s.listing) {
+		s.listing <- struct{}{}
+	}
+	if j, err := s.Create(ctx, aliceSession, "token", doc.ID, "csv", new(9)); err != nil || *j.Sheet != 9 {
+		t.Fatal(j, err)
+	}
+	if _, err := s.Create(ctx, aliceSession, "token", doc.ID, "csv", nil); !errors.Is(err, domain.ErrConversionQueueFull) {
+		t.Fatal(err)
+	}
+	if engine.calls != 1 || len(s.queue) != 2 {
+		t.Fatal(engine.calls, len(s.queue))
 	}
 	<-s.direct
 	if _, err := s.FileSheets(ctx, "x.xlsx", 4<<20+1, strings.NewReader("")); !errors.Is(err, domain.ErrPayloadTooLarge) {

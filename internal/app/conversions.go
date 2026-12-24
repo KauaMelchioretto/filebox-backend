@@ -107,6 +107,7 @@ type ConversionService struct {
 	// busy serializes engine runs between the worker and direct conversions.
 	busy    chan struct{}
 	direct  chan struct{}
+	listing chan struct{} // like direct, for the worksheets of stored documents
 	timeout time.Duration
 	running atomic.Pointer[string] // job whose output may still appear on disk
 	// OnDone, when set before Run, is called after each job.
@@ -127,6 +128,7 @@ func NewConversionService(docs *DocumentService, jobs ConversionRepository, sess
 		slots:   make(chan struct{}, capacity),
 		busy:    make(chan struct{}, 1),
 		direct:  make(chan struct{}, maxDirectWaiting),
+		listing: make(chan struct{}, maxDirectWaiting),
 		timeout: time.Minute,
 	}
 }
@@ -184,14 +186,18 @@ func (s *ConversionService) Create(ctx context.Context, sess domain.Session, tok
 	}
 	if source == "xlsx" {
 		sheets, err := s.listStored(ctx, sess, id)
-		if err != nil {
+		switch {
+		case err == nil:
+			chosen, _, err := selectSheet(sheets, sheet)
+			if err != nil {
+				return domain.Conversion{}, err
+			}
+			sheet = &chosen.Index
+		case errors.Is(err, domain.ErrConversionQueueFull) && sheet != nil:
+			// The engine is busy, which is what the queue is for: the worker checks the choice.
+		default:
 			return domain.Conversion{}, err
 		}
-		chosen, _, err := selectSheet(sheets, sheet)
-		if err != nil {
-			return domain.Conversion{}, err
-		}
-		sheet = &chosen.Index
 	}
 	// Reserve capacity before persisting. Only this producer can fill its slot.
 	select {
@@ -369,10 +375,10 @@ type DirectConversion struct {
 
 // withEngine bounds both the number of bodies in memory and the wait for
 // the single codec slot. Load the body before taking that slot.
-func (s *ConversionService) withEngine(ctx context.Context, load func() ([]byte, error), work func(context.Context, []byte) error) error {
+func (s *ConversionService) withEngine(ctx context.Context, slots chan struct{}, load func() ([]byte, error), work func(context.Context, []byte) error) error {
 	select {
-	case s.direct <- struct{}{}:
-		defer func() { <-s.direct }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	default:
 		return domain.ErrConversionQueueFull
 	}
@@ -423,7 +429,7 @@ func (s *ConversionService) DocumentSheets(ctx context.Context, sess domain.Sess
 
 func (s *ConversionService) listStored(ctx context.Context, sess domain.Session, id string) ([]Worksheet, error) {
 	var sheets []Worksheet
-	err := s.withEngine(ctx, func() ([]byte, error) {
+	err := s.withEngine(ctx, s.listing, func() ([]byte, error) {
 		src, err := s.docs.Open(ctx, sess, id, false)
 		if err != nil {
 			return nil, err
@@ -460,7 +466,7 @@ func (s *ConversionService) FileSheets(ctx context.Context, name string, size in
 		return nil, err
 	}
 	var sheets []Worksheet
-	err = s.withEngine(ctx, directInput(body, f.maxInput), func(run context.Context, data []byte) error {
+	err = s.withEngine(ctx, s.direct, directInput(body, f.maxInput), func(run context.Context, data []byte) error {
 		sheets, err = s.engine.Sheets(run, data)
 		return err
 	})
@@ -511,7 +517,7 @@ func (s *ConversionService) ConvertDirect(ctx context.Context, name, target stri
 		return DirectConversion{}, domain.ErrUnsupportedConversion
 	}
 	result := DirectConversion{Name: outputName(name, f.target), MimeType: f.mime}
-	err = s.withEngine(ctx, directInput(body, f.maxInput), func(run context.Context, data []byte) error {
+	err = s.withEngine(ctx, s.direct, directInput(body, f.maxInput), func(run context.Context, data []byte) error {
 		if source == "xlsx" {
 			sheet, result.Name, err = s.sheetOutput(run, data, sheet, result.Name)
 			if err != nil {

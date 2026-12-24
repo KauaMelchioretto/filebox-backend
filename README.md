@@ -329,8 +329,8 @@ arquivo quando há escolha. Abas ocultas nunca são exportadas. Linhas e colunas
 |---|---|
 | Arquivo | UTF-8 sem BOM, vírgula, registros terminados em CRLF, vazios mantidos na posição |
 | Texto | Como armazenado, inclusive zeros à esquerda e quebras de linha |
-| Número | Decimal com ponto, sem moeda, porcentagem ou milhar: `12,5%` vira `0.125` |
-| Data e hora | `2026-12-24`, `08:30:00` ou `2026-12-24T08:30:00`; duração em `HH:MM:SS` |
+| Número | Decimal com ponto, sem moeda, porcentagem ou milhar: `12,5%` vira `0.125`. Frações são arredondadas a 15 dígitos significativos, como o Excel mostra |
+| Data e hora | `2026-12-24`, `08:30:00` ou `2026-12-24T08:30:00`; duração em `HH:MM:SS`. Frações de segundo só quando o formato da célula as mostra. Número que não cabe numa data sai como número |
 | Booleano e erro | `TRUE` ou `FALSE`; erros como texto (`#DIV/0!`) |
 | Fórmula | O último valor salvo, que pode estar desatualizado. Nada é recalculado nem executado |
 
@@ -339,8 +339,10 @@ Arquivo com senha falha com `password_protected`.
 
 **Proteção contra fórmulas no CSV.** Planilhas podem executar textos que começam com `=`, `+`, `-` ou `@`.
 Esses textos, os de largura total equivalentes e os iniciados por tabulação ou quebra de linha recebem um
-apóstrofo na frente (`=1+1` vira `'=1+1`) e o aviso `formula_text_escaped`. Células numéricas e textos que são
-só um número, como `-7`, não mudam. Quem lê o CSV por programa deve considerar esse apóstrofo.
+apóstrofo na frente (`=1+1` vira `'=1+1`) e o aviso `formula_text_escaped`. O mesmo vale depois de `;`,
+tabulação ou quebra de linha dentro do texto (`a;=1+1` vira `a;'=1+1`), porque o Excel em português separa
+o CSV por `;`. Itens de lista (`- item` numa nova linha), células numéricas e textos que são só um número,
+como `-7`, não mudam. Quem lê o CSV por programa deve considerar esse apóstrofo.
 
 A conversão pode devolver avisos em `warnings` (ou no cabeçalho `X-Conversion-Warnings`, na avulsa):
 `formatting_lost`, `formula_cached_values`, `formula_text_escaped` e `hidden_rows_or_columns_included`.

@@ -36,11 +36,12 @@ func (e Engine) Convert(ctx context.Context, source string, data []byte, sheet *
 		return nil, domain.ErrInvalidInput
 	}
 	var codes bytes.Buffer
-	if err := invokeCodec(ctx, "xlsx:"+strconv.Itoa(*sheet), data, dst, &cappedWriter{&codes, 256}); err != nil {
+	if err := invokeCodec(ctx, "xlsx:"+strconv.Itoa(*sheet), data, dst, &cappedWriter{&codes, 4096}); err != nil {
 		return nil, err
 	}
 	var warnings []string
-	if json.Unmarshal(codes.Bytes(), &warnings) != nil || len(warnings) == 0 || warnings[0] != formattingLost {
+	// Only the first line is ours: the runtime may add its own messages when the child exits.
+	if json.NewDecoder(&codes).Decode(&warnings) != nil || len(warnings) == 0 || warnings[0] != formattingLost {
 		return nil, domain.ErrConverterUnavailable
 	}
 	for _, w := range warnings {

@@ -265,7 +265,9 @@ func (b *workbook) value(c *sheetCell, l *sheetLayout) (string, error) {
 				return "", domain.ErrInvalidInput
 			}
 			if len(b.styles) > 0 && b.styles[i] != plainNumber {
-				return excelDate(raw, b.styles[i], b.date1904)
+				if text, ok := excelDate(raw, b.styles[i], b.date1904); ok {
+					return text, nil
+				}
 			}
 		}
 		return decimal(raw)
@@ -275,11 +277,9 @@ func (b *workbook) value(c *sheetCell, l *sheetLayout) (string, error) {
 	if utf8.RuneCountInString(text) > maxCellChars {
 		return "", domain.ErrPayloadTooLarge
 	}
-	if dangerous(text) {
-		l.escaped = true
-		return "'" + text, nil
-	}
-	return text, nil
+	safe := escapeFormulas(text)
+	l.escaped = l.escaped || safe != text
+	return safe, nil
 }
 
 // encoding/csv's UseCRLF also rewrites newlines inside fields. Only record

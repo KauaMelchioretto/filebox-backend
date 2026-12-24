@@ -113,6 +113,53 @@ func TestCSV02Dates(t *testing.T) {
 	checkCSV(t, p, "1904-01-01\r\n")
 }
 
+// The literals below are the ones Excel itself writes for the values in the comments.
+func TestCSV03ExcelNumbers(t *testing.T) {
+	for raw, want := range map[string]string{
+		"19.989999999999998": "19.99", "33.299999999999997": "33.3", "7.0000000000000007E-2": "0.07",
+		"4.3499999999999996": "4.35", "-1.1000000000000001": "-1.1", "1.2100000000000002": "1.21",
+		"9007199254740993": "9007199254740993", "123456789012345678": "123456789012345678", "0.5": "0.5", "1E+20": "100000000000000000000",
+	} {
+		if got, err := decimal(raw); err != nil || got != want {
+			t.Errorf("%s = %s, %v; want %s", raw, got, err, want)
+		}
+	}
+}
+
+func TestCSV02Formats(t *testing.T) {
+	for _, tc := range []struct{ format, value, want string }{
+		{"dd/mm/yyyy", "20240115", "20240115"}, // typed without separators: Excel shows #####
+		{"dd/mm/yyyy", "2958466", "2958466"},
+		{"[h]:mm", "20240115", "20240115"},
+		{`[=0]"-";dd/mm/yyyy`, "45292", "2024-01-01"},
+		{`[=0]"";[h]:mm`, "1.5", "36:00:00"},
+		{`0.00;[Red]-0.00;"d"`, "45292", "45292"},
+		{"General;dd/mm/yyyy", "45292", "45292"},
+		{"mm:ss.0", "0.000966435185", "00:01:23.5"},
+		{"dd/mm/yyyy hh:mm:ss.000", "45292.250000011574", "2024-01-01T06:00:00.001"},
+		{"hh:mm:ss", "0.000966435185", "00:01:23"},
+		{"mm:ss.0", "0.5", "12:00:00"},
+	} {
+		b := &workbook{styles: []numberKind{customFormat(tc.format)}}
+		c := &sheetCell{hasValue: true, style: "0"}
+		c.raw.WriteString(tc.value)
+		if got, err := b.value(c, &sheetLayout{}); err != nil || got != tc.want {
+			t.Errorf("%s with %s = %q, %v; want %q", tc.value, tc.format, got, err, tc.want)
+		}
+	}
+}
+
+func TestEscapeFormulas(t *testing.T) {
+	for in, want := range map[string]string{
+		"a;=3+3;b": "a;'=3+3;b", "a;-5;+7": "a;-5;+7", "a;-x": "a;'-x", "ok\n=4+4": "ok\n'=4+4", "ok\r\n@x": "ok\r\n'@x",
+		"itens:\n- a\n- b": "itens:\n- a\n- b", "ok\n-cmd": "ok\n'-cmd", "- a": "'- a", "\t=1": "'\t'=1", "": "", "a=b;c": "a=b;c",
+	} {
+		if got := escapeFormulas(in); got != want {
+			t.Errorf("%q = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestCSV03Formula(t *testing.T) {
 	p := workbookPartsForTest(`<row><c><f>1-6</f><v>-5</v></c><c t="str"><f>""</f><v></v></c><c t="str"><v>-5</v></c><c t="str"><v>+0.50</v></c></row>`)
 	checkCSV(t, p, "-5,,-5,+0.50\r\n", cachedValues)

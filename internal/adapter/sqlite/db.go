@@ -158,3 +158,10 @@ func (d *DB) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	return nil
 }
+
+// flush moves the write-ahead log into the database file, so that what secure_delete erased is
+// gone from both and not only at the next automatic checkpoint. It is best effort: the change
+// itself is already committed, and a failed flush is repeated by that checkpoint.
+func (d *DB) flush(ctx context.Context) {
+	_, _ = d.sql.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+}

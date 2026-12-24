@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,17 +102,40 @@ func TestDeletionLeavesNoKeyInTheFile(t *testing.T) {
 	if err := NewUserRepo(db).Create(ctx, u); err != nil {
 		t.Fatal(err)
 	}
+	defer db.Close()
+	db.flush(ctx) // the key reaches the main file, as in a server that has been up for a while
 	if err := NewAccountRepo(db).BeginDeletion(ctx, u.ID, domain.AuditEntry{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil { // moves the WAL into the file
+	for _, name := range []string{path, path + "-wal"} {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte("must disappear")) {
+			t.Fatalf("the deleted key is still in %s", filepath.Base(name))
+		}
+	}
+}
+
+// An invite that was being created while its author was deleted would come back to life with
+// the end of the deletion, which clears its author.
+func TestNoInviteFromAnAccountBeingDeleted(t *testing.T) {
+	ctx := t.Context()
+	db := openTemp(t)
+	a, b := mkUser("alice"), mkUser("bob")
+	for _, u := range []domain.User{a, b} {
+		u.Role = domain.RoleAdmin
+		if err := NewUserRepo(db).Create(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := NewAccountRepo(db).BeginDeletion(ctx, a.ID, domain.AuditEntry{}); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
+	_, hash := domain.NewInviteCode()
+	inv := domain.Invite{ID: domain.NewID(), CodeHash: hash, CreatedBy: a.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	if err := NewInviteRepo(db).Create(ctx, inv); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatal(err)
-	}
-	if bytes.Contains(b, []byte("must disappear")) {
-		t.Fatal("the deleted key is still in the database file")
 	}
 }

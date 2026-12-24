@@ -22,14 +22,19 @@ const (
 	timeOnly
 	dateTime
 	duration
+
+	// subsecond is added to a kind whose format shows fractions of a second.
+	subsecond numberKind = 1 << 4
 )
 
 func builtinFormat(id int) numberKind {
 	switch id {
 	case 14, 15, 16, 17, 27, 28, 29, 30, 31, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58:
 		return dateOnly
-	case 18, 19, 20, 21, 32, 33, 45, 47:
+	case 18, 19, 20, 21, 32, 33, 45:
 		return timeOnly
+	case 47:
+		return timeOnly | subsecond
 	case 22:
 		return dateTime
 	case 46:
@@ -38,10 +43,25 @@ func builtinFormat(id int) numberKind {
 	return plainNumber
 }
 
+// customFormat classifies a number format by its first section that formats a number. Sections
+// of literal text only, such as the first of [=0]"-";dd/mm/yyyy, say nothing about the others.
 func customFormat(code string) numberKind {
 	code = strings.ToLower(code)
-	var date, clock, month bool
-	for i := 0; i < len(code); i++ {
+	for code != "" {
+		kind, literal, rest := formatSection(code)
+		if !literal {
+			return kind
+		}
+		code = rest
+	}
+	return plainNumber
+}
+
+func formatSection(code string) (kind numberKind, literal bool, rest string) {
+	var date, clock, month, elapsed, fraction, number bool
+	i := 0
+scan:
+	for ; i < len(code); i++ {
 		switch code[i] {
 		case '"':
 			i++
@@ -53,33 +73,49 @@ func customFormat(code string) numberKind {
 		case '[':
 			end := strings.IndexByte(code[i:], ']')
 			if end < 0 {
-				return plainNumber
+				return plainNumber, false, ""
 			}
 			switch code[i+1 : i+end] {
 			case "h", "hh", "m", "mm", "s", "ss":
-				return duration
+				elapsed = true
 			}
 			i += end
 		case ';':
-			i = len(code)
+			break scan
 		case 'y', 'd':
 			date = true
 		case 'h', 's':
 			clock = true
 		case 'm':
 			month = true
+		case '.':
+			fraction = fraction || (clock || elapsed) && i+1 < len(code) && code[i+1] == '0'
+		case '0', '#', '?', '@':
+			number = true
+		case 'g': // general
+			number = true
+			i += len("eneral")
 		}
 	}
-	switch {
-	case date && clock:
-		return dateTime
-	case clock:
-		return timeOnly
-	case date || month:
-		return dateOnly
-	default:
-		return plainNumber
+	if i < len(code) {
+		rest = code[i+1:]
 	}
+	switch {
+	case elapsed:
+		kind = duration
+	case date && clock:
+		kind = dateTime
+	case clock:
+		kind = timeOnly
+	case date || month:
+		kind = dateOnly
+	default:
+		return plainNumber, !number, rest
+	}
+	if fraction && kind != dateOnly {
+		kind |= subsecond
+	}
+	return kind, false, rest
 }
 
 func (b *workbook) readStyles() error {
@@ -123,28 +159,36 @@ func (b *workbook) readStyles() error {
 	})
 }
 
-func excelDate(value string, kind numberKind, epoch1904 bool) (string, error) {
+// excelDate formats a serial number. ok is false when it is not a number or does not fit in a
+// date, as when someone types 20240115 in a column formatted as date: Excel shows ##### there.
+func excelDate(value string, kind numberKind, epoch1904 bool) (text string, ok bool) {
 	n, err := strconv.ParseFloat(value, 64)
 	if err != nil || math.IsNaN(n) || math.Abs(n) > 3_000_000 {
-		return "", domain.ErrInvalidInput
+		return "", false
 	}
+	const day = 86_400_000 // milliseconds
+	unit := 1000.0
+	if kind&subsecond != 0 {
+		unit = 1
+	}
+	kind &^= subsecond
+	round := func(days float64) int64 { return int64(math.Round(days*day/unit) * unit) }
 	if kind == duration {
-		seconds := int64(math.Round(math.Abs(n) * 86400))
-		sign := ""
-		if n < 0 {
+		ms, sign := round(math.Abs(n)), ""
+		if n < 0 && ms > 0 {
 			sign = "-"
 		}
-		return fmt.Sprintf("%s%02d:%02d:%02d", sign, seconds/3600, seconds/60%60, seconds%60), nil
+		return sign + clockText(ms), true
 	}
-	days := int(math.Floor(n))
-	seconds := int(math.Round((n - math.Floor(n)) * 86400))
-	if seconds == 86400 && kind != dateOnly {
-		days++
-		seconds = 0
+	days, ms := int(math.Floor(n)), round(n-math.Floor(n))
+	if ms == day {
+		ms = 0
+		if kind != dateOnly {
+			days++
+		}
 	}
-	clock := fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
 	if kind == timeOnly {
-		return clock, nil
+		return clockText(ms), true
 	}
 	// Excel kept Lotus 1-2-3's fictitious leap day as serial 60.
 	date := "1900-02-29"
@@ -155,21 +199,30 @@ func excelDate(value string, kind numberKind, epoch1904 bool) (string, error) {
 		} else if days > 60 {
 			days--
 		}
-		day := base.AddDate(0, 0, days)
-		if day.Year() < 1 || day.Year() > 9999 {
-			return "", domain.ErrInvalidInput
+		d := base.AddDate(0, 0, days)
+		if d.Year() < 1 || d.Year() > 9999 {
+			return "", false
 		}
-		date = day.Format(time.DateOnly)
+		date = d.Format(time.DateOnly)
 	}
 	if kind == dateTime {
-		return date + "T" + clock, nil
+		return date + "T" + clockText(ms), true
 	}
-	return date, nil
+	return date, true
+}
+
+func clockText(ms int64) string {
+	s := fmt.Sprintf("%02d:%02d:%02d", ms/3_600_000, ms/60_000%60, ms/1000%60)
+	if ms%1000 != 0 {
+		s += strings.TrimRight(fmt.Sprintf(".%03d", ms%1000), "0")
+	}
+	return s
 }
 
 var decimalNumber = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
 
-// Expand scientific notation without rounding an integer through float64.
+// decimal expands scientific notation. Integers keep every digit. Excel stores 19.99 as
+// 19.989999999999998, so a fraction is rounded to the 15 significant digits Excel shows.
 func decimal(value string) (string, error) {
 	if !decimalNumber.MatchString(value) {
 		return "", domain.ErrInvalidInput
@@ -202,6 +255,13 @@ func decimal(value string) (string, error) {
 	}
 	whole = strings.TrimLeft(whole, "0")
 	fraction = strings.TrimRight(fraction, "0")
+	if fraction != "" && len(whole) < 15 && len(strings.TrimLeft(whole+fraction, "0")) > 15 {
+		f, err := strconv.ParseFloat(sign+whole+"."+fraction, 64)
+		if err != nil {
+			return "", domain.ErrInvalidInput
+		}
+		return decimal(strconv.FormatFloat(f, 'e', 14, 64))
+	}
 	if whole == "" {
 		whole = "0"
 	}
@@ -247,16 +307,40 @@ func decodeEscapes(s string) string {
 	return out.String()
 }
 
-func dangerous(s string) bool {
-	if s == "" {
-		return false
+// escapeFormulas puts an apostrophe before whatever a spreadsheet could run as a formula: at
+// the start of the text and, because Excel splits CSV at ';' in many languages without
+// honouring quotes in the middle of a line, after each separator inside it. A sign followed by
+// a number is data, and one followed by a space after a line break is a list item.
+func escapeFormulas(s string) string {
+	var out strings.Builder
+	if s != "" && strings.ContainsRune("\t\r\n", rune(s[0])) {
+		out.WriteByte('\'')
 	}
-	r, _ := utf8.DecodeRuneInString(s)
+	for first := true; ; first = false {
+		end := strings.IndexAny(s, ";\t\r\n")
+		part := s
+		if end >= 0 {
+			part = s[:end]
+		}
+		if runsAsFormula(part, first) {
+			out.WriteByte('\'')
+		}
+		out.WriteString(part)
+		if end < 0 {
+			return out.String()
+		}
+		out.WriteByte(s[end])
+		s = s[end+1:]
+	}
+}
+
+func runsAsFormula(part string, first bool) bool {
+	r, size := utf8.DecodeRuneInString(part)
 	switch r {
-	case '+', '-':
-		return !decimalNumber.MatchString(s)
-	case '=', '@', '＝', '＋', '－', '＠', '\t', '\r', '\n':
+	case '=', '@', '＝', '＋', '－', '＠':
 		return true
+	case '+', '-':
+		return !decimalNumber.MatchString(part) && (first || !strings.HasPrefix(part[size:], " "))
 	}
 	return false
 }

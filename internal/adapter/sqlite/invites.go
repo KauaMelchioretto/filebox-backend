@@ -16,11 +16,14 @@ type InviteRepo struct{ db *DB }
 // NewInviteRepo returns an InviteRepo backed by db.
 func NewInviteRepo(db *DB) *InviteRepo { return &InviteRepo{db: db} }
 
-// Create inserts inv. Only its code hash is stored.
+// Create inserts inv. Only its code hash is stored. The creator must still be active, or an
+// invite could outlive the account that was being deleted: domain.ErrUnauthorized.
 func (r *InviteRepo) Create(ctx context.Context, inv domain.Invite) error {
-	_, err := r.db.sql.ExecContext(ctx,
-		`INSERT INTO invites (id, code_hash, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		inv.ID, inv.CodeHash, nullString(inv.CreatedBy), toNanos(inv.CreatedAt), toNanos(inv.ExpiresAt))
+	creator := nullString(inv.CreatedBy)
+	err := changeOne(ctx, r.db.sql, domain.ErrUnauthorized, `
+		INSERT INTO invites (id, code_hash, created_by, created_at, expires_at) SELECT ?, ?, ?, ?, ?
+		WHERE ? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')`,
+		inv.ID, inv.CodeHash, creator, toNanos(inv.CreatedAt), toNanos(inv.ExpiresAt), creator, creator)
 	if err != nil {
 		return fmt.Errorf("create invite: %w", err)
 	}

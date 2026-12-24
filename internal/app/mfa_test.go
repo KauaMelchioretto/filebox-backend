@@ -850,6 +850,21 @@ func TestReplacedKeyClosesEnrollment(t *testing.T) {
 	if e.svc.enrollmentOpen() {
 		t.Fatal("enrollment still open")
 	}
+
+	// An older factor must not be sealed with that key either, whatever the order of the list.
+	e = newMFAEnv(t)
+	alice, bob := e.register("alice"), e.register("bob")
+	e.enable("alice")
+	e.sealer.versions = []int{1, 2}
+	e.enable("bob")
+	f = e.mfa.factors[bob.ID]
+	f.SealedSecret = []byte("sealed with another key")
+	e.mfa.factors[bob.ID] = f
+	n, err := e.svc.ResealFactors(context.Background())
+	wantErr(t, err, domain.ErrMFAUnavailable)
+	if n != 0 || e.mfa.factors[alice.ID].KeyVersion != 1 {
+		t.Fatalf("resealed %d, alice's key %d", n, e.mfa.factors[alice.ID].KeyVersion)
+	}
 }
 
 // Without the second factor configured in the service, its operations are refused.

@@ -344,8 +344,9 @@ func TestADM04_DeleteAccountAndResume(t *testing.T) {
 	// Killed right after the worker published the output of a conversion of the deleted account:
 	// the worker had no time to take the file back. Its last step before that, the rename, is
 	// done here on the file it was writing.
+	pause := 50 * time.Millisecond // for the clean-up to look at the queue; halved on fast machines
 	for try := 0; ; try++ {
-		if try == 10 {
+		if try == 15 {
 			t.Fatal("every conversion ended before the server was killed")
 		}
 		v := s.register(fmt.Sprintf("vitima-%d", try))
@@ -354,7 +355,8 @@ func TestADM04_DeleteAccountAndResume(t *testing.T) {
 		writing := func() bool { _, err := os.Stat(part); return err == nil }
 		eventually(t, 10*time.Second, "the output of the conversion", writing)
 		admin.remove(v).want(202)
-		time.Sleep(50 * time.Millisecond) // the clean-up looks at the queue while the job still writes
+		time.Sleep(pause)
+		pause /= 2
 		s.stop()
 		published := writing()
 		if published {

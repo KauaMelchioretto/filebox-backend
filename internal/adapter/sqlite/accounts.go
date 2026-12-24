@@ -31,7 +31,11 @@ func (r *AccountRepo) SetStatus(ctx context.Context, id string, status domain.Us
 
 func (r *AccountRepo) BeginDeletion(ctx context.Context, id string, e domain.AuditEntry) error {
 	e.Action = domain.AuditUserDelete
-	return r.changeStatus(ctx, id, domain.UserDeleting, e)
+	if err := r.changeStatus(ctx, id, domain.UserDeleting, e); err != nil {
+		return err
+	}
+	r.db.flush(ctx)
+	return nil
 }
 
 func (r *AccountRepo) changeStatus(ctx context.Context, id string, status domain.UserStatus, e domain.AuditEntry) error {
@@ -181,6 +185,9 @@ func (r *AccountRepo) FinishDeletions(ctx context.Context, at time.Time) ([]stri
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(ids) > 0 {
+		r.db.flush(ctx)
 	}
 	return ids, nil
 }

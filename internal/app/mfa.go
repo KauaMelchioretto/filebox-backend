@@ -674,16 +674,21 @@ func (s *AuthService) ResealFactors(ctx context.Context) (int, error) {
 		}
 		return 0, nil
 	}
+	// Every factor of the current version first: nothing may be sealed with a replaced key.
+	for _, f := range factors {
+		if f.KeyVersion != current {
+			continue
+		}
+		secret, err := s.openFactor(f)
+		clear(secret)
+		if err != nil {
+			s.Config.MFAEnrollment = false
+			return 0, fmt.Errorf("the key of version %d was replaced, enrollment closed: %w", current, err)
+		}
+	}
 	done, errs := 0, []error(nil)
 	for _, f := range factors {
 		if f.KeyVersion == current {
-			secret, err := s.openFactor(f)
-			clear(secret)
-			if err != nil {
-				s.Config.MFAEnrollment = false
-				errs = append(errs, fmt.Errorf("the key of version %d was replaced, enrollment closed: %w", current, err))
-				break
-			}
 			continue
 		}
 		if err := s.reseal(ctx, f); err != nil {
