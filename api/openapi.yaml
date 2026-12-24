@@ -17,6 +17,9 @@ info:
       answer `404 Not Found`: the API never confirms that another user's id exists.
     * Uploads may be sent already compressed by the client (`gzip` or `zstd`), which
       is the fastest path on a 100 Mbit/s link. The server always stores zstd.
+    * Requests are limited per client IP. Over the limit, any `/v1` endpoint answers
+      `429` with code `too_many_requests` and `Retry-After` in seconds. Allowed CORS
+      origins can read both, and CORS preflights do not count towards the limit.
   license:
     name: MIT
 servers:

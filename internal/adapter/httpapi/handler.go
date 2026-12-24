@@ -30,7 +30,10 @@ type Deps struct {
 	// Ready reports readiness (database reachable); nil means always ready.
 	Ready       func(ctx context.Context) error
 	CORSOrigins []string // allowed origins; "*" allows any
-	Logger      *slog.Logger
+	// RateLimit wraps the routes inside the CORS layer, so its 429 carries the CORS headers
+	// and preflights do not reach it; nil means no limit.
+	RateLimit func(http.Handler) http.Handler
+	Logger    *slog.Logger
 }
 
 type server struct {
@@ -84,7 +87,11 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("PUT /v1/uploads/{id}/chunks/{index}", s.auth(s.putChunk))
 	mux.HandleFunc("POST /v1/uploads/{id}/complete", s.auth(s.completeUpload))
 
-	return s.recoverer(s.cors(mux))
+	var routes http.Handler = mux
+	if s.RateLimit != nil {
+		routes = s.RateLimit(mux)
+	}
+	return s.recoverer(s.cors(routes))
 }
 
 // ---- middleware ----
@@ -117,7 +124,9 @@ func (s *server) cors(next http.Handler) http.Handler {
 			h.Add("Vary", "Origin")
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Encoding, Content-Length, X-Content-SHA256, Retry-After, Location")
-			if r.Method == http.MethodOptions {
+			// Only a real preflight is answered here, before the rate limit. Any other OPTIONS
+			// goes on to the limiter and the router.
+			if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Encoding, X-Content-SHA256, X-Chunk-SHA256")
 				h.Set("Access-Control-Max-Age", "600")
