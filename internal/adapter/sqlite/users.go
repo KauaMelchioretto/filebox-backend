@@ -14,7 +14,8 @@ import (
 // sqliteConstraintUnique is SQLITE_CONSTRAINT_UNIQUE.
 const sqliteConstraintUnique = 2067
 
-const userColumns = `id, nickname, password_hash, wrapped_key, created_at, role, max_documents, recovery_wrapped_key`
+const baseUserColumns = `id, nickname, password_hash, wrapped_key, created_at, role, max_documents, recovery_wrapped_key`
+const userColumns = baseUserColumns + `, status, mfa_required_at_signup, mfa_remind_after`
 
 // execer is what *sql.DB and *sql.Tx have in common for inserts.
 type execer interface {
@@ -33,10 +34,15 @@ func (r *UserRepo) Create(ctx context.Context, u domain.User) error {
 }
 
 func insertUser(ctx context.Context, ex execer, u domain.User) error {
-	_, err := ex.ExecContext(ctx,
-		`INSERT INTO users (`+userColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.ID, u.Nickname, u.PasswordHash, u.WrappedKey, toNanos(u.CreatedAt),
-		string(u.Role.OrUser()), nullInt(u.MaxDocuments), nullBytes(u.RecoveryWrappedKey))
+	// The users_signup_cutoff trigger also enforces the policy when using defaults.
+	query := `INSERT INTO users (` + baseUserColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+	args := []any{u.ID, u.Nickname, u.PasswordHash, u.WrappedKey, toNanos(u.CreatedAt),
+		string(u.Role.OrUser()), nullInt(u.MaxDocuments), nullBytes(u.RecoveryWrappedKey)}
+	if u.Status != "" || u.MFARequiredAtSignup || !u.MFARemindAfter.IsZero() {
+		query = `INSERT INTO users (` + userColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		args = append(args, u.Status.OrActive(), u.MFARequiredAtSignup, nullableTime(u.MFARemindAfter))
+	}
+	_, err := ex.ExecContext(ctx, query, args...)
 	if err != nil {
 		var se *msqlite.Error
 		if errors.As(err, &se) && se.Code() == sqliteConstraintUnique {
@@ -55,7 +61,8 @@ func (r *UserRepo) CreateWithInvite(ctx context.Context, u domain.User, codeHash
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
-		`UPDATE invites SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+		`UPDATE invites SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+		 AND NOT EXISTS (SELECT 1 FROM users WHERE id = invites.created_by AND status <> 'active')`,
 		toNanos(now), codeHash, toNanos(now))
 	if err != nil {
 		return fmt.Errorf("claim invite: %w", err)
@@ -126,7 +133,7 @@ func (r *UserRepo) SetRole(ctx context.Context, id string, role domain.Role) err
 func (r *UserRepo) UpdateCredentials(ctx context.Context, id string, from, to domain.Credentials) error {
 	res, err := r.db.sql.ExecContext(ctx,
 		`UPDATE users SET password_hash = ?, wrapped_key = ?, recovery_wrapped_key = ?
-		 WHERE id = ? AND password_hash = ? AND wrapped_key = ? AND recovery_wrapped_key IS ?`,
+		 WHERE id = ? AND status <> 'deleting' AND password_hash = ? AND wrapped_key = ? AND recovery_wrapped_key IS ?`,
 		to.PasswordHash, to.WrappedKey, nullBytes(to.RecoveryWrappedKey),
 		id, from.PasswordHash, from.WrappedKey, nullBytes(from.RecoveryWrappedKey))
 	if err != nil {
@@ -178,24 +185,31 @@ func (r *UserRepo) get(ctx context.Context, where string, arg any) (domain.User,
 
 func scanUser(s scanner) (domain.User, error) {
 	var (
-		u    domain.User
-		ts   int64
-		role string
-		maxD sql.NullInt64
+		u        domain.User
+		ts       int64
+		role     string
+		maxD     sql.NullInt64
+		reminder sql.NullInt64
 	)
-	if err := s.Scan(&u.ID, &u.Nickname, &u.PasswordHash, &u.WrappedKey, &ts, &role, &maxD, &u.RecoveryWrappedKey); err != nil {
+	if err := s.Scan(&u.ID, &u.Nickname, &u.PasswordHash, &u.WrappedKey, &ts, &role, &maxD, &u.RecoveryWrappedKey,
+		&u.Status, &u.MFARequiredAtSignup, &reminder); err != nil {
 		return domain.User{}, err
 	}
 	if len(u.RecoveryWrappedKey) == 0 {
 		u.RecoveryWrappedKey = nil
 	}
 	u.CreatedAt = fromNanos(ts)
+	u.MFARemindAfter = optTime(reminder)
 	u.Role = domain.Role(role)
 	if maxD.Valid {
 		n := int(maxD.Int64)
 		u.MaxDocuments = &n
 	}
 	return u, nil
+}
+
+func nullableTime(t time.Time) sql.NullInt64 {
+	return sql.NullInt64{Int64: toNanos(t), Valid: !t.IsZero()}
 }
 
 func nullInt(p *int) sql.NullInt64 {
