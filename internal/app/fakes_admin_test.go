@@ -106,3 +106,120 @@ func (f *fakeUsers) update(id string, fn func(*domain.User)) error {
 }
 
 func intPtr(n int) *int { return &n }
+
+// fakeAccounts is an in-memory AccountRepository over fakeUsers. It keeps a real queue and
+// leaves the last administrator to the SQL tests.
+type fakeAccounts struct {
+	users *fakeUsers
+	mu    sync.Mutex
+	queue []PendingBlob
+	audit []domain.AuditEntry
+	err   error // returned by every queue operation
+	// onChange runs when the state of an account changes, before the caller goes on.
+	onChange func(id string)
+}
+
+func (f *fakeAccounts) change(id string, st domain.UserStatus, e domain.AuditEntry) error {
+	if err := f.users.update(id, func(u *domain.User) { u.Status = st }); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.audit = append(f.audit, e)
+	f.mu.Unlock()
+	if f.onChange != nil {
+		f.onChange(id)
+	}
+	return nil
+}
+
+func (f *fakeAccounts) SetStatus(_ context.Context, id string, st domain.UserStatus, e domain.AuditEntry) error {
+	return f.change(id, st, e)
+}
+
+func (f *fakeAccounts) BeginDeletion(_ context.Context, id string, e domain.AuditEntry) error {
+	return f.change(id, domain.UserDeleting, e)
+}
+
+func (f *fakeAccounts) PendingBlobs(_ context.Context, limit int) ([]PendingBlob, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.queue[:min(limit, len(f.queue))]), f.err
+}
+
+func (f *fakeAccounts) PendingBlobsOf(_ context.Context, ownerID string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, b := range f.queue {
+		if b.OwnerID == ownerID {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *fakeAccounts) take(blobID string) (PendingBlob, bool) {
+	i := slices.IndexFunc(f.queue, func(b PendingBlob) bool { return b.BlobID == blobID })
+	if i < 0 {
+		return PendingBlob{}, false
+	}
+	b := f.queue[i]
+	f.queue = slices.Delete(f.queue, i, i+1)
+	return b, true
+}
+
+func (f *fakeAccounts) BlobDeleted(_ context.Context, blobID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	f.take(blobID)
+	return nil
+}
+
+func (f *fakeAccounts) PostponeBlob(_ context.Context, blobID string, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if b, ok := f.take(blobID); ok {
+		f.queue = append(f.queue, b)
+	}
+	return f.err
+}
+
+func (f *fakeAccounts) FinishDeletions(ctx context.Context, _ time.Time) ([]string, error) {
+	users, _ := f.users.List(ctx)
+	var done []string
+	for _, u := range users {
+		if n, _ := f.PendingBlobsOf(ctx, u.ID); u.Status == domain.UserDeleting && n == 0 {
+			f.users.mu.Lock()
+			delete(f.users.byNick, strings.ToLower(u.Nickname))
+			f.users.mu.Unlock()
+			done = append(done, u.ID)
+		}
+	}
+	return done, nil
+}
+
+func (f *fakeAccounts) DeleteDocument(context.Context, string, string, domain.AuditEntry) error {
+	return domain.ErrNotFound
+}
+
+func (f *fakeAccounts) RecordAudit(_ context.Context, e domain.AuditEntry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.audit = append(f.audit, e)
+	return nil
+}
+
+func (f *fakeAccounts) pending() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.queue)
+}
+
+// stubAuthorizer answers with fixed decisions.
+type stubAuthorizer struct{ admin, recent error }
+
+func (s stubAuthorizer) AuthorizeAdmin(context.Context, domain.Session) error { return s.admin }
+func (s stubAuthorizer) RequireRecentAuth(domain.Session) error               { return s.recent }

@@ -261,10 +261,14 @@ func run(log *slog.Logger) error {
 	if err := conversions.Recover(ctx); err != nil {
 		return fmt.Errorf("recover conversions: %w", err)
 	}
-	// Account administration (A7) is wired here: AdminService also takes locks, revoker,
-	// sqlite.NewAccountRepo(db), auth as its app.AdminAuthorizer and adminNick; its Cleaner runs
-	// once at start-up and then every minute with the sweeps below.
-	admin := &app.AdminService{Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock}
+	accounts := sqlite.NewAccountRepo(db)
+	cleaner := app.NewCleaner(accounts, blobs, clock, log)
+	admin := &app.AdminService{
+		Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock,
+		Authorizer: auth, MFA: factors,
+		Accounts: accounts, Locks: locks, Revoker: revoker, Tickets: tickets, Cleaner: cleaner,
+		EnvAdmin: adminNick,
+	}
 
 	// Before EnsureAdmin, so that an administrator created by this start is a new account too.
 	if started, err := applyMFAPolicy(ctx, mfaCfg, factors, users, clock.Now()); err != nil {
@@ -339,9 +343,15 @@ func run(log *slog.Logger) error {
 			stop()
 		}
 	}()
+	cleanerDone := make(chan struct{})
+	go func() {
+		defer close(cleanerDone)
+		cleaner.Run(ctx)
+	}()
 	defer func() {
 		stop()
 		<-workerDone
+		<-cleanerDone
 	}()
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("listening", "addr", addr, "data_dir", dataDir)
