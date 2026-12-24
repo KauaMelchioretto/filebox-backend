@@ -344,13 +344,14 @@ func TestADM04_DeleteAccountAndResume(t *testing.T) {
 	// Killed right after the worker published the output of a conversion of the deleted account:
 	// the worker had no time to take the file back. Its last step before that, the rename, is
 	// done here on the file it was writing.
+	largest := limitWorkbook(t)    // the slowest conversion there is
 	pause := 50 * time.Millisecond // for the clean-up to look at the queue; halved on fast machines
 	for try := 0; ; try++ {
 		if try == 15 {
 			t.Fatal("every conversion ended before the server was killed")
 		}
 		v := s.register(fmt.Sprintf("vitima-%d", try))
-		job := v.slowJobs(1)[0]
+		job := v.tryConvert(v.upload("grande.xlsx", largest), "csv", nil).want(202).str("id")
 		part := filepath.Join(s.dir, "store", "tmp", job+".part")
 		writing := func() bool { _, err := os.Stat(part); return err == nil }
 		eventually(t, 10*time.Second, "the output of the conversion", writing)
