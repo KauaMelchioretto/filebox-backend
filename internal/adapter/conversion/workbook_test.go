@@ -79,7 +79,9 @@ func TestCSV01Rectangular(t *testing.T) {
 	p := workbookPartsForTest(`<row hidden="1"><c t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><r><t>a,"b"</t></r><r><t>&#10;c_x000D_d</t></r></is></c></row>
  <row r="3"><c r="B3" t="str"><v>001</v></c><c t="b"><v>1</v></c><c t="b"><v>0</v></c><c t="e"><v>#N/A</v></c></row>`)
 	checkCSV(t, p, " café 😀,,\"a,\"\"b\"\"\nc\rd\",,\r\n,,,,\r\n,001,TRUE,FALSE,#N/A\r\n", hiddenIncluded)
-	checkCSV(t, workbookPartsForTest(`<row r="2"><c t="str"><v>_x005F_x0041_</v></c></row><row/>`), "\"\"\r\n_x0041_\r\n\"\"\r\n")
+	checkCSV(t, workbookPartsForTest(`<row r="2"><c t="str"><v>_x005F_x0041_</v></c></row><row/>`), "\"\"\r\n_x0041_\r\n")
+	// Formatting-only cells, even at the sheet's last position, do not widen the output.
+	checkCSV(t, workbookPartsForTest(`<row><c><v>1</v></c><c s="1"/></row><row r="1048576"><c r="XFD1048576" s="1"/></row>`), "1\r\n")
 	var x bytes.Buffer
 	if err := spreadsheet([]byte("001,Olá\n-5,=1+1"), &x); err != nil {
 		t.Fatal(err)
@@ -103,13 +105,13 @@ func TestCSV03Formula(t *testing.T) {
 	checkCSV(t, p, "-5,,-5,+0.50\r\n", cachedValues)
 	var row strings.Builder
 	row.WriteString("<row>")
-	for _, prefix := range []string{"=", "+", "-", "@", "＝", "＋", "－", "＠", "&#9;", "&#13;"} {
+	for _, prefix := range []string{"=", "+", "-", "@", "＝", "＋", "－", "＠", "&#9;", "&#13;", "&#10;"} {
 		fmt.Fprintf(&row, `<c t="inlineStr"><is><t>%sx</t></is></c>`, prefix)
 	}
 	row.WriteString("</row>")
 	p = workbookPartsForTest(row.String())
 	p["data/a.xml"] = strings.Replace(p["data/a.xml"], "<sheetData>", `<cols><col hidden="true"/></cols><sheetData>`, 1)
-	checkCSV(t, p, "'=x,'+x,'-x,'@x,'＝x,'＋x,'－x,'＠x,'\tx,\"'\rx\"\r\n", escapedText, hiddenIncluded)
+	checkCSV(t, p, "'=x,'+x,'-x,'@x,'＝x,'＋x,'－x,'＠x,'\tx,\"'\rx\",\"'\nx\"\r\n", escapedText, hiddenIncluded)
 }
 
 func TestCSV04Invalid(t *testing.T) {
@@ -128,7 +130,7 @@ func TestCSV04Invalid(t *testing.T) {
 		{"zip", []byte("invalid"), ""}, {"ole", []byte(ole), ""}, {"password", []byte(encrypted), "password_protected"},
 		{"workbook", xlsxArchive(t, map[string]string{"x": "y"}, -1), ""},
 		{"hidden", xlsxArchive(t, hidden, -1), "no_visible_sheet"},
-		{"empty", xlsxArchive(t, workbookPartsForTest("<row/>"), -1), "empty_sheet"},
+		{"empty", xlsxArchive(t, workbookPartsForTest(`<row><c s="1"/></row>`), -1), "empty_sheet"},
 		{"formula", xlsxArchive(t, workbookPartsForTest(`<row><c t="str"><f>NOW()</f></c></row>`), -1), "formula_without_cache"},
 		{"corrupt", xlsxArchive(t, workbookPartsForTest("<row>"), -1), ""},
 		{"directive", xlsxArchive(t, workbookPartsForTest("<!DOCTYPE data>"), -1), ""},
@@ -145,8 +147,8 @@ func TestCSV04Invalid(t *testing.T) {
 
 func TestCSV05Limits(t *testing.T) {
 	for name, rows := range map[string]string{
-		"area":   `<row r="123"><c r="XFD123"/></row>`,
-		"row":    `<row r="1048576"><c r="XFD1048576"/></row>`,
+		"area":   `<row r="123"><c r="XFD123"><v>1</v></c></row>`,
+		"row":    `<row r="1048576"><c r="A1048576"><v>1</v></c></row>`,
 		"column": `<row><c r="XFE1"/></row>`,
 		"text":   `<row><c t="str"><v>` + strings.Repeat("a", maxCellChars+1) + `</v></c></row>`,
 		"token":  strings.Repeat(" ", maxXMLToken+4096),
@@ -168,7 +170,7 @@ func TestCSV05Limits(t *testing.T) {
 	if _, err := openWorkbook(xlsxArchive(t, parts, -1)); !errors.Is(err, domain.ErrPayloadTooLarge) {
 		t.Fatal(err)
 	}
-	parts = workbookPartsForTest("<row><c/></row>")
+	parts = workbookPartsForTest("<row><c><v>1</v></c></row>")
 	parts["data/s.xml"] = "<sst>" + strings.Repeat("<si/>", maxSharedStrings+1) + "</sst>"
 	if err := workbookCodec(xlsxArchive(t, parts, -1), "0", io.Discard, io.Discard); !errors.Is(err, domain.ErrPayloadTooLarge) {
 		t.Fatal(err)

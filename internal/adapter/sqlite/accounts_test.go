@@ -135,7 +135,7 @@ func TestInactiveOwnerCannotPublish(t *testing.T) {
 		if err := docs.Create(ctx, output); !errors.Is(err, domain.ErrAccountInactive) {
 			t.Fatal("upload", err)
 		}
-		if err := jobs.Complete(ctx, output, 10, 0, u.CreatedAt); !errors.Is(err, domain.ErrAccountInactive) {
+		if err := jobs.Complete(ctx, output, 10, 0, u.CreatedAt, nil); !errors.Is(err, domain.ErrAccountInactive) {
 			t.Fatal("conversion", err)
 		}
 	}

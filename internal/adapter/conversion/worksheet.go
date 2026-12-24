@@ -18,6 +18,8 @@ const (
 	hiddenIncluded = "hidden_rows_or_columns_included"
 )
 
+// sheetLayout covers the cells that hold something. Spreadsheet programs also write
+// formatting-only rows and cells, sometimes at the very end of the sheet.
 type sheetLayout struct {
 	width, height, cells    int
 	hidden, cached, escaped bool
@@ -42,7 +44,7 @@ func (b *workbook) export(part string, dst io.Writer) ([]string, error) {
 	if err := b.scanSheet(part, &layout, nil); err != nil {
 		return nil, err
 	}
-	if layout.cells == 0 {
+	if layout.height == 0 {
 		return nil, sheetError("empty_sheet")
 	}
 	if err := b.readStyles(); err != nil {
@@ -123,9 +125,6 @@ func cellColumn(ref string, row int) (int, error) {
 		i++
 	}
 	n, err := strconv.Atoi(ref[i:])
-	if n > maxRows {
-		return 0, domain.ErrPayloadTooLarge
-	}
 	if err != nil || col == 0 || n != row {
 		return 0, domain.ErrInvalidInput
 	}
@@ -164,11 +163,7 @@ func (b *workbook) scanSheet(part string, l *sheetLayout, out *csvOutput) error 
 					}
 					next = n
 				}
-				if next > maxRows || next*l.width > maxArea {
-					return domain.ErrPayloadTooLarge
-				}
 				row, col = next, 0
-				l.height = row
 				l.hidden = l.hidden || xmlTrue(attr(e, "", "hidden"))
 			}
 			return nil
@@ -190,18 +185,17 @@ func (b *workbook) scanSheet(part string, l *sheetLayout, out *csvOutput) error 
 					}
 					next = n
 				}
-				if next > maxColumns || row*next > maxArea || l.cells >= maxSheetCells {
+				if next > maxColumns || l.cells >= maxSheetCells {
 					return domain.ErrPayloadTooLarge
 				}
 				col = next
-				l.width = max(l.width, col)
 				l.cells++
 				cell = sheetCell{kind: attr(v, "", "t"), style: attr(v, "", "s")}
 			} else if depth == 5 {
 				switch stack[4] {
 				case "f":
 					cell.formula = true
-				case "v":
+				case "v", "is":
 					cell.hasValue = true
 				}
 			}
@@ -210,7 +204,14 @@ func (b *workbook) scanSheet(part string, l *sheetLayout, out *csvOutput) error 
 				return appendText(&cell.raw, v)
 			}
 		case xml.EndElement:
-			if depth == 4 && out != nil {
+			if depth != 4 || !cell.hasValue && !cell.formula {
+				return nil
+			}
+			l.height, l.width = row, max(l.width, col)
+			if row > maxRows || row*l.width > maxArea {
+				return domain.ErrPayloadTooLarge
+			}
+			if out != nil {
 				value, err := b.value(&cell, l)
 				if err != nil {
 					return err
@@ -229,9 +230,6 @@ func (b *workbook) value(c *sheetCell, l *sheetLayout) (string, error) {
 			return "", sheetError("formula_without_cache")
 		}
 		l.cached = true
-	}
-	if !c.hasValue && c.kind != "inlineStr" {
-		return "", nil
 	}
 	var text string
 	switch c.kind {

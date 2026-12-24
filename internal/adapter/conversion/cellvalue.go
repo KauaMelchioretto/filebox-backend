@@ -255,7 +255,7 @@ func dangerous(s string) bool {
 	switch r {
 	case '+', '-':
 		return !decimalNumber.MatchString(s)
-	case '=', '@', '＝', '＋', '－', '＠', '\t', '\r':
+	case '=', '@', '＝', '＋', '－', '＠', '\t', '\r', '\n':
 		return true
 	}
 	return false
