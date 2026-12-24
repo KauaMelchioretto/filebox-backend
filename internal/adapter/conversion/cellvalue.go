@@ -92,9 +92,11 @@ scan:
 			fraction = fraction || (clock || elapsed) && i+1 < len(code) && code[i+1] == '0'
 		case '0', '#', '?', '@':
 			number = true
-		case 'g': // general
-			number = true
-			i += len("eneral")
+		case 'g': // General, or an era as in ggge"年"m"月"
+			if strings.HasPrefix(code[i:], "general") {
+				number = true
+				i += len("eneral")
+			}
 		}
 	}
 	if i < len(code) {
@@ -309,8 +311,8 @@ func decodeEscapes(s string) string {
 
 // escapeFormulas puts an apostrophe before whatever a spreadsheet could run as a formula: at
 // the start of the text and, because Excel splits CSV at ';' in many languages without
-// honouring quotes in the middle of a line, after each separator inside it. A sign followed by
-// a number is data, and one followed by a space after a line break is a list item.
+// honouring quotes in the middle of a line, after each separator inside it. Plain numbers are
+// data and stay as they are.
 func escapeFormulas(s string) string {
 	var out strings.Builder
 	if s != "" && strings.ContainsRune("\t\r\n", rune(s[0])) {
@@ -322,7 +324,12 @@ func escapeFormulas(s string) string {
 		if end >= 0 {
 			part = s[:end]
 		}
-		if runsAsFormula(part, first) {
+		content := part
+		if !first {
+			// Quotes there are read as an empty quoted text followed by the rest.
+			content = strings.TrimLeft(part, "\" ")
+		}
+		if runsAsFormula(content) {
 			out.WriteByte('\'')
 		}
 		out.WriteString(part)
@@ -334,13 +341,13 @@ func escapeFormulas(s string) string {
 	}
 }
 
-func runsAsFormula(part string, first bool) bool {
-	r, size := utf8.DecodeRuneInString(part)
+func runsAsFormula(s string) bool {
+	r, _ := utf8.DecodeRuneInString(s)
 	switch r {
 	case '=', '@', '＝', '＋', '－', '＠':
 		return true
 	case '+', '-':
-		return !decimalNumber.MatchString(part) && (first || !strings.HasPrefix(part[size:], " "))
+		return !decimalNumber.MatchString(s)
 	}
 	return false
 }

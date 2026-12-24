@@ -139,6 +139,8 @@ func TestCSV02Formats(t *testing.T) {
 		{"dd/mm/yyyy hh:mm:ss.000", "45292.250000011574", "2024-01-01T06:00:00.001"},
 		{"hh:mm:ss", "0.000966435185", "00:01:23"},
 		{"mm:ss.0", "0.5", "12:00:00"},
+		{`[$-411]ggge"年"m"月"d"日";@`, "45292", "2024-01-01"},
+		{"[$-411]ge.m.d;@", "45292", "2024-01-01"},
 	} {
 		b := &workbook{styles: []numberKind{customFormat(tc.format)}}
 		c := &sheetCell{hasValue: true, style: "0"}
@@ -152,7 +154,7 @@ func TestCSV02Formats(t *testing.T) {
 func TestEscapeFormulas(t *testing.T) {
 	for in, want := range map[string]string{
 		"a;=3+3;b": "a;'=3+3;b", "a;-5;+7": "a;-5;+7", "a;-x": "a;'-x", "ok\n=4+4": "ok\n'=4+4", "ok\r\n@x": "ok\r\n'@x",
-		"itens:\n- a\n- b": "itens:\n- a\n- b", "ok\n-cmd": "ok\n'-cmd", "- a": "'- a", "\t=1": "'\t'=1", "": "", "a=b;c": "a=b;c",
+		"itens:\n- a\n-5": "itens:\n'- a\n-5", "a;\"=3+3;b": "a;'\"=3+3;b", "a;+ 3+4;b": "a;'+ 3+4;b", "a; =3": "a;' =3", "a;\"b\"": "a;\"b\"", "ok\n-cmd": "ok\n'-cmd", "- a": "'- a", "\t=1": "'\t'=1", "": "", "a=b;c": "a=b;c",
 	} {
 		if got := escapeFormulas(in); got != want {
 			t.Errorf("%q = %q, want %q", in, got, want)

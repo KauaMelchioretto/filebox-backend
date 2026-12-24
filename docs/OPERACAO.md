@@ -50,8 +50,8 @@ continuam intactos e o acesso volta quando a chave volta. Não há outro caminho
 3. Confira que só resta a versão nova: `SELECT key_version, count(*) FROM mfa_factors GROUP BY 1;`
 4. Retire a linha antiga do servidor, mas arquive a chave enquanto existir backup feito com ela.
 
-Nunca troque o valor de uma versão existente. O início não detecta esse engano, e os fatores novos
-ficariam cifrados com outra chave sob o mesmo número. Após mexer no arquivo, teste um login com 2FA.
+Nunca troque o valor de uma versão existente. Se algum fator usa essa versão, o início avisa no log
+(`enrollment closed`) e pausa a configuração de autenticadores até a chave certa voltar. Após mexer no arquivo, teste um login com 2FA.
 Se a chave **e** uma cópia do banco vazarem, a rotação não basta: peça que cada pessoa troque o autenticador.
 
 ## Backup
@@ -101,6 +101,9 @@ A conta só some da administração quando não resta arquivo.
 quem tiver a senha ou a chave de recuperação da época. Defina um prazo de retenção (sugestão: 30 dias),
 apague os backups vencidos e informe esse prazo a quem pedir a exclusão. No banco atual as chaves
 apagadas são sobrescritas (`secure_delete`).
+
+Convites de um administrador inativo ficam suspensos até a reativação. Os não usados de uma conta excluída são
+revogados.
 
 O administrador definido em `FILEBOX_ADMIN_NICKNAME` não pode ser inativado nem excluído enquanto estiver no `.env`.
 

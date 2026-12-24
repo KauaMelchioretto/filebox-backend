@@ -341,8 +341,8 @@ Arquivo com senha falha com `password_protected`.
 Esses textos, os de largura total equivalentes e os iniciados por tabulação ou quebra de linha recebem um
 apóstrofo na frente (`=1+1` vira `'=1+1`) e o aviso `formula_text_escaped`. O mesmo vale depois de `;`,
 tabulação ou quebra de linha dentro do texto (`a;=1+1` vira `a;'=1+1`), porque o Excel em português separa
-o CSV por `;`. Itens de lista (`- item` numa nova linha), células numéricas e textos que são só um número,
-como `-7`, não mudam. Quem lê o CSV por programa deve considerar esse apóstrofo.
+o CSV por `;`. Isso inclui itens de lista
+(`- item` numa nova linha vira `'- item`). Células numéricas e textos que são só um número, como `-7`, não mudam. Quem lê o CSV por programa deve considerar esse apóstrofo.
 
 A conversão pode devolver avisos em `warnings` (ou no cabeçalho `X-Conversion-Warnings`, na avulsa):
 `formatting_lost`, `formula_cached_values`, `formula_text_escaped` e `hidden_rows_or_columns_included`.

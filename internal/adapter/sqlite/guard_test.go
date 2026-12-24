@@ -139,3 +139,29 @@ func TestNoInviteFromAnAccountBeingDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInvitesOfInactiveAdminAreSuspended(t *testing.T) {
+	ctx := t.Context()
+	db := openTemp(t)
+	a, b := mkUser("alice"), mkUser("bob")
+	for _, u := range []domain.User{a, b} {
+		u.Role = domain.RoleAdmin
+		if err := NewUserRepo(db).Create(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, hash := domain.NewInviteCode()
+	invites := NewInviteRepo(db)
+	if err := invites.Create(ctx, domain.Invite{ID: domain.NewID(), CodeHash: hash, CreatedBy: a.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []domain.UserStatus{domain.UserInactive, domain.UserActive} {
+		if err := NewAccountRepo(db).SetStatus(ctx, a.ID, status, domain.AuditEntry{}); err != nil {
+			t.Fatal(err)
+		}
+		list, err := invites.List(ctx)
+		if err != nil || len(list) != 1 || list[0].Suspended != (status == domain.UserInactive) {
+			t.Fatalf("%s: %+v, %v", status, list, err)
+		}
+	}
+}

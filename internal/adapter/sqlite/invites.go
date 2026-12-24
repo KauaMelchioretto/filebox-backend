@@ -33,8 +33,9 @@ func (r *InviteRepo) Create(ctx context.Context, inv domain.Invite) error {
 // List returns every invite, newest first, with the nickname of the user who used it.
 func (r *InviteRepo) List(ctx context.Context) ([]app.InviteInfo, error) {
 	rows, err := r.db.sql.QueryContext(ctx, `
-		SELECT i.id, i.code_hash, i.created_by, i.created_at, i.expires_at, i.used_by, i.used_at, i.revoked_at, u.nickname
-		FROM invites i LEFT JOIN users u ON u.id = i.used_by
+		SELECT i.id, i.code_hash, i.created_by, i.created_at, i.expires_at, i.used_by, i.used_at, i.revoked_at, u.nickname,
+		       COALESCE(c.status <> 'active', 0)
+		FROM invites i LEFT JOIN users u ON u.id = i.used_by LEFT JOIN users c ON c.id = i.created_by
 		ORDER BY i.created_at DESC, i.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list invites: %w", err)
@@ -49,7 +50,7 @@ func (r *InviteRepo) List(ctx context.Context) ([]app.InviteInfo, error) {
 			usedAt, revokedAt       sql.NullInt64
 		)
 		inv := &info.Invite
-		if err := rows.Scan(&inv.ID, &inv.CodeHash, &createdBy, &created, &expires, &usedBy, &usedAt, &revokedAt, &nick); err != nil {
+		if err := rows.Scan(&inv.ID, &inv.CodeHash, &createdBy, &created, &expires, &usedBy, &usedAt, &revokedAt, &nick, &info.Suspended); err != nil {
 			return nil, fmt.Errorf("list invites: %w", err)
 		}
 		inv.CreatedBy, inv.UsedBy, info.UsedByNickname = createdBy.String, usedBy.String, nick.String

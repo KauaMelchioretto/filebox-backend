@@ -616,14 +616,21 @@ func (s *AuthService) recordFailure(key string, now time.Time) {
 	}
 }
 
-// recordFactorFailure counts a wrong second factor of userID, with its own lock-out.
+// recordFactorFailure counts a wrong second factor of userID, with its own lock-out. Only
+// accounts whose password was accepted get here, so the table needs no pruning, and nothing
+// but an accepted factor forgets a failure.
 func (s *AuthService) recordFactorFailure(userID string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.factorFailures == nil {
 		s.factorFailures = make(map[string]*loginFailures)
 	}
-	f := countFailure(s.factorFailures, userID, now, factorLockoutMax)
+	f := s.factorFailures[userID]
+	if f == nil {
+		f = &loginFailures{}
+		s.factorFailures[userID] = f
+	}
+	f.count++
 	if f.count >= factorMaxFailures {
 		f.lockedUntil = now.Add(doubled(factorLockoutBase, factorLockoutMax, f.count-factorMaxFailures))
 	}

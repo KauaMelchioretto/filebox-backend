@@ -330,7 +330,8 @@ func TestAccountRefusalOrder(t *testing.T) {
 		{"no authorizer", nil, "bad", "root", domain.ErrReauthRequired, true},
 		{"malformed id", stubAuthorizer{}, "bad", "root", domain.ErrNotFound, true},
 		{"unknown id", stubAuthorizer{}, domain.NewID(), "root", domain.ErrNotFound, true},
-		{"own account", stubAuthorizer{}, e.admin.UserID, "root", domain.ErrSelfOperation, true},
+		{"own account defined by the environment", stubAuthorizer{}, e.admin.UserID, "root", domain.ErrAdminManagedByEnv, true},
+		{"own account", stubAuthorizer{}, e.admin.UserID, "", domain.ErrSelfOperation, true},
 		{"defined by the environment", stubAuthorizer{}, e.target.ID, "aLICE", domain.ErrAdminManagedByEnv, true},
 		{"confirmation", stubAuthorizer{}, e.target.ID, "", domain.ErrConfirmationMismatch, false},
 	} {

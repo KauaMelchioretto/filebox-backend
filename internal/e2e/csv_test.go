@@ -200,7 +200,7 @@ func TestCSV04_Formulas(t *testing.T) {
 	texts := []string{"=HYPERLINK(\"http://x\")", "+cmd|' /C calc'!A0", "-2+3", "@SUM(1)", "＝1", "＋1", "－1a", "＠x", "&#9;=1", "_x000D_=1",
 		"-5", "+55", "-0.5", "a=b", "'já", " =1", "a;=3+3;b", "itens:\n- a\n=4+4"}
 	want := []string{"'=HYPERLINK(\"http://x\")", "'+cmd|' /C calc'!A0", "'-2+3", "'@SUM(1)", "'＝1", "'＋1", "'－1a", "'＠x", "'\t'=1", "'\r'=1",
-		"-5", "+55", "-0.5", "a=b", "'já", " =1", "a;'=3+3;b", "itens:\n- a\n'=4+4"}
+		"-5", "+55", "-0.5", "a=b", "'já", " =1", "a;'=3+3;b", "itens:\n'- a\n'=4+4"}
 	escaped := u.upload("texto.xlsx", workbook(t, nil, tab{name: "P", rows: cells(texts...) + `<row><c><v>-7</v></c></row>`}))
 	out, job = u.convert(escaped, "csv", nil)
 	records := readCSV(t, u.content(out))

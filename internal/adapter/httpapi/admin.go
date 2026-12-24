@@ -72,7 +72,7 @@ func (s *server) listInvites(w http.ResponseWriter, r *http.Request, sess domain
 		items = append(items, map[string]any{
 			"id": i.Invite.ID, "created_at": i.Invite.CreatedAt, "expires_at": i.Invite.ExpiresAt,
 			"used_at": optTime(i.Invite.UsedAt), "used_by_nickname": optString(i.UsedByNickname),
-			"revoked_at": optTime(i.Invite.RevokedAt),
+			"revoked_at": optTime(i.Invite.RevokedAt), "suspended": i.Suspended,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})

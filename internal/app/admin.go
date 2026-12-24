@@ -344,10 +344,10 @@ func (s *AdminService) lockUser(ctx context.Context, id string) (_ AdminUser, un
 // administrator is refused by the repository, in the statement that changes the state.
 func removable(sess domain.Session, u AdminUser) error {
 	switch {
-	case u.User.ID == sess.UserID:
-		return domain.ErrSelfOperation
 	case u.ManagedByEnv:
 		return domain.ErrAdminManagedByEnv
+	case u.User.ID == sess.UserID:
+		return domain.ErrSelfOperation
 	}
 	return nil
 }

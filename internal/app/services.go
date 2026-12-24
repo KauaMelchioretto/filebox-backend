@@ -47,6 +47,7 @@ func ParseRegistrationMode(s string) (RegistrationMode, error) {
 type InviteInfo struct {
 	Invite         domain.Invite
 	UsedByNickname string // "" while unused
+	Suspended      bool   // cannot be used while the admin who created it is not active
 }
 
 // CreatedInvite is a new invite with its code, which is never retrievable again.

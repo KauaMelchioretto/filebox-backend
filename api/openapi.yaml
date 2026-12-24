@@ -78,7 +78,7 @@ paths:
       summary: Create a user with a nickname, a password and an invite code
       description: |
         With `FILEBOX_REGISTRATION=invite` (default) a valid, unused, unexpired invite code
-        issued by an admin is required; with `open` it is ignored.
+        issued by an admin who is still active is required; with `open` it is ignored.
       security: []
       requestBody:
         required: true
@@ -513,10 +513,12 @@ paths:
       description: |
         JPEG/JPG to PNG or PNG to JPEG (6 MiB, 4 million pixels, 8192 per side),
         CSV to XLSX or TXT to MD (2 MiB), MD to HTML or HTML to MD (256 KiB),
-        DOCX to PDF (4 MiB, requires local Gotenberg). Text must be UTF-8.
+        DOCX to PDF (4 MiB, requires local Gotenberg), XLSX to CSV (4 MiB, one worksheet).
+        Text must be UTF-8.
         Output is limited to 16 MiB and counts towards upload and storage limits.
         Keep the session active. Authorization lasts two minutes from submission.
-        A full queue returns 429, oversized input 413 and unsupported pairs 422.
+        A full queue, or a busy converter when an XLSX comes without `sheet`, returns 429
+        `conversion_queue_full` without Retry-After; oversized input 413 and unsupported pairs 422.
         A supported pair whose converter is not configured returns 422 with
         code converter_not_configured.
       requestBody:
@@ -546,6 +548,9 @@ paths:
         "413": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
+        "500": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+        "504": { $ref: "#/components/responses/Problem" }
   /v1/documents/{id}/sheets:
     parameters:
       - $ref: "#/components/parameters/DocumentId"
@@ -563,8 +568,10 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
         "413": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/Problem" }
-        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "429": { $ref: "#/components/responses/Problem" }
+        "500": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
+        "504": { $ref: "#/components/responses/Problem" }
   /v1/conversions/{id}:
     parameters:
       - name: id
@@ -640,8 +647,10 @@ paths:
         "413": { $ref: "#/components/responses/Problem" }
         "415": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/Problem" }
-        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "429": { $ref: "#/components/responses/Problem" }
+        "500": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
+        "504": { $ref: "#/components/responses/Problem" }
   /v1/convert:
     post:
       tags: [conversions]
@@ -1351,6 +1360,7 @@ components:
         expires_at: { type: string, format: date-time }
         used_at: { type: [string, "null"], format: date-time }
         used_by_nickname: { type: [string, "null"] }
+        suspended: { type: boolean, description: It cannot be used while the administrator who created it is inactive. }
         revoked_at: { type: [string, "null"], format: date-time }
     AdminUser:
       type: object
