@@ -37,7 +37,8 @@ type conversionJob struct {
 
 func (c client) waitConversion(token, id string) conversionJob {
 	c.t.Helper()
-	return c.waitConversionWithin(token, id, 5*time.Second)
+	// Every job starts a child process, which takes seconds with -race on a busy machine.
+	return c.waitConversionWithin(token, id, time.Minute)
 }
 
 func (c client) waitConversionWithin(token, id string, timeout time.Duration) conversionJob {
