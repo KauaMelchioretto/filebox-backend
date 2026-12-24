@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
@@ -107,6 +108,15 @@ type ConversionService struct {
 	busy    chan struct{}
 	direct  chan struct{}
 	timeout time.Duration
+	running atomic.Pointer[string] // job whose output may still appear on disk
+	// OnDone, when set before Run, is called after each job.
+	OnDone func()
+}
+
+// Writing reports whether the worker may still store or take back the blob id.
+func (s *ConversionService) Writing(id string) bool {
+	r := s.running.Load()
+	return r != nil && *r == id
 }
 
 func NewConversionService(docs *DocumentService, jobs ConversionRepository, sessions ConversionGrants, engine Converter) *ConversionService {
@@ -253,6 +263,14 @@ func (s *ConversionService) Run(ctx context.Context) error {
 
 func (s *ConversionService) process(parent context.Context, task conversionTask) error {
 	j := task.job
+	// Before Start: a job that the database shows as running is always announced here.
+	s.running.Store(&j.ID)
+	defer func() {
+		s.running.Store(nil)
+		if s.OnDone != nil {
+			s.OnDone()
+		}
+	}()
 	claimed, err := s.jobs.Start(parent, j, clockNow(s.docs.Clock))
 	if err != nil || !claimed {
 		return err

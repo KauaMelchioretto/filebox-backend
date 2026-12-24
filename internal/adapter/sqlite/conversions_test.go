@@ -33,7 +33,7 @@ func TestMigrationFromV03AndInterruptedConversion(t *testing.T) {
 		}
 	}
 	u := mkUser("alice")
-	if err := NewUserRepo(old).Create(ctx, u); err != nil {
+	if err := insertOldUser(ctx, old, u); err != nil {
 		t.Fatal(err)
 	}
 	doc := mkDoc(u.ID, time.Now(), 10, 6)
@@ -188,7 +188,7 @@ func TestConversionSheetsMigrationAndPublication(t *testing.T) {
 	u := mkUser("alice")
 	now := time.Now()
 	source := mkDoc(u.ID, now, 10, 6)
-	if err := NewUserRepo(old).Create(ctx, u); err != nil {
+	if err := insertOldUser(ctx, old, u); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewDocumentRepo(old).Create(ctx, source); err != nil {
@@ -238,4 +238,12 @@ func TestConversionSheetsMigrationAndPublication(t *testing.T) {
 	if got, err := NewDocumentRepo(db).List(ctx, u.ID); err != nil || len(got) != 2 {
 		t.Fatal(got, err)
 	}
+}
+
+// insertOldUser stores u as the releases before schema 5 did.
+func insertOldUser(ctx context.Context, db *DB, u domain.User) error {
+	_, err := db.sql.ExecContext(ctx, `INSERT INTO users (`+baseUserColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Nickname, u.PasswordHash, u.WrappedKey, toNanos(u.CreatedAt), string(u.Role.OrUser()),
+		nullInt(u.MaxDocuments), nullBytes(u.RecoveryWrappedKey))
+	return err
 }

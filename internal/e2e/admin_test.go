@@ -354,8 +354,7 @@ func TestADM04_DeleteAccountAndResume(t *testing.T) {
 		writing := func() bool { _, err := os.Stat(part); return err == nil }
 		eventually(t, 10*time.Second, "the output of the conversion", writing)
 		admin.remove(v).want(202)
-		for writing() && s.count(`SELECT count(*) FROM pending_blobs`) > 0 {
-		}
+		time.Sleep(50 * time.Millisecond) // the clean-up looks at the queue while the job still writes
 		s.stop()
 		published := writing()
 		if published {

@@ -314,7 +314,9 @@ func (o *csvOutput) field(row, col int, s string) error {
 		o.w.WriteByte(',')
 	}
 	o.col = col
-	if s == "" && o.width == 1 || strings.ContainsAny(s, ",\r\n\"") {
+	// ';' needs no quotes in RFC 4180, but readers that guess the separator, such as Filebox's
+	// own CSV converter, would split the text.
+	if s == "" && o.width == 1 || strings.ContainsAny(s, ",;\r\n\"") {
 		o.w.WriteByte('"')
 		o.w.WriteString(strings.ReplaceAll(s, "\"", "\"\""))
 		return o.w.WriteByte('"')

@@ -653,7 +653,9 @@ func (s *AuthService) within(at time.Time, window time.Duration) bool {
 // ResealFactors encrypts with the current key the factors sealed with an older one and returns
 // how many it changed. Run it at start-up, before serving. A factor that cannot be opened is
 // left as it is and reported in the error, as are existing factors when there is no key at
-// all (domain.ErrMFAUnavailable): their owners cannot sign in until the key is back.
+// all (domain.ErrMFAUnavailable): their owners cannot sign in until the key is back. When the
+// current key does not open a factor sealed with its own version, the key was changed without
+// a new version: enrollment closes, so that one version never mixes factors of two keys.
 func (s *AuthService) ResealFactors(ctx context.Context) (int, error) {
 	if s.MFA == nil {
 		return 0, nil
@@ -662,7 +664,7 @@ func (s *AuthService) ResealFactors(ctx context.Context) (int, error) {
 	if s.Sealer.Available() {
 		current = s.Sealer.CurrentVersion()
 	}
-	factors, err := s.MFA.FactorsWithOldKey(ctx, current)
+	factors, err := s.MFA.FactorsWithOldKey(ctx, 0) // every factor
 	if err != nil {
 		return 0, fmt.Errorf("list second factors: %w", err)
 	}
@@ -674,6 +676,16 @@ func (s *AuthService) ResealFactors(ctx context.Context) (int, error) {
 	}
 	done, errs := 0, []error(nil)
 	for _, f := range factors {
+		if f.KeyVersion == current {
+			secret, err := s.openFactor(f)
+			clear(secret)
+			if err != nil {
+				s.Config.MFAEnrollment = false
+				errs = append(errs, fmt.Errorf("the key of version %d was replaced, enrollment closed: %w", current, err))
+				break
+			}
+			continue
+		}
 		if err := s.reseal(ctx, f); err != nil {
 			errs = append(errs, fmt.Errorf("factor %s, key version %d: %w", f.ID, f.KeyVersion, err))
 			continue

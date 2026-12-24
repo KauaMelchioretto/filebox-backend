@@ -56,7 +56,10 @@ func (r *MFARepo) Activate(ctx context.Context, f domain.MFAFactor, replaces str
 		if err := insertCodes(ctx, tx, f.ID, codeHashes); err != nil {
 			return err
 		}
-		return setReminder(ctx, tx, f.UserID, time.Time{})
+		if err := setReminder(ctx, tx, f.UserID, time.Time{}); err != nil {
+			return err
+		}
+		return guardKeys(ctx, tx, f.UserID)
 	})
 }
 
@@ -137,7 +140,10 @@ func (r *MFARepo) Disable(ctx context.Context, userID, factorID string, remindAf
 		if err := changeOne(ctx, tx, domain.ErrMFANotEnabled, `DELETE FROM mfa_factors WHERE user_id = ? AND id = ?`, userID, factorID); err != nil {
 			return fmt.Errorf("disable factor: %w", err)
 		}
-		return setReminder(ctx, tx, userID, remindAfter)
+		if err := setReminder(ctx, tx, userID, remindAfter); err != nil {
+			return err
+		}
+		return guardKeys(ctx, tx, userID)
 	})
 }
 

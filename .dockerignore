@@ -3,3 +3,4 @@ dist
 deploy/data
 deploy/.env
 **/*_test.go
+deploy/secrets

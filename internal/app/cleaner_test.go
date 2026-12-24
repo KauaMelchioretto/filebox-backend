@@ -179,3 +179,21 @@ func TestCleanerResumes(t *testing.T) {
 		}
 	})
 }
+
+// The output of a running conversion may not be on disk yet. Forgetting it because there was
+// nothing to delete would leave the file behind if the server died right after writing it.
+func TestCleanerKeepsBlobsInUse(t *testing.T) {
+	e := newCleanEnv(t, 2)
+	busy := e.accounts.queue[0].BlobID
+	inUse := true
+	e.cleaner.InUse = func(id string) bool { return inUse && id == busy }
+	wantErr(t, e.cleaner.clean(t.Context()), nil)
+	if len(e.accounts.queue) != 1 || e.accounts.queue[0].BlobID != busy || e.finished() {
+		t.Fatalf("queue = %v, finished = %v", e.accounts.queue, e.finished())
+	}
+	inUse = false
+	wantErr(t, e.cleaner.clean(t.Context()), nil)
+	if len(e.accounts.queue) != 0 || !e.finished() {
+		t.Fatalf("queue = %v, finished = %v", e.accounts.queue, e.finished())
+	}
+}

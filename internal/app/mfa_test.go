@@ -836,6 +836,22 @@ func TestResealFactors(t *testing.T) {
 	wantErr(t, err, nil)
 }
 
+// A key replaced under the same version cannot open the factors that exist: start-up reports
+// it, and enrollment closes before a new factor is sealed with the wrong key.
+func TestReplacedKeyClosesEnrollment(t *testing.T) {
+	e := newMFAEnv(t)
+	alice := e.register("alice")
+	e.enable("alice")
+	f := e.mfa.factors[alice.ID]
+	f.SealedSecret = []byte("sealed with another key")
+	e.mfa.factors[alice.ID] = f
+	_, err := e.svc.ResealFactors(context.Background())
+	wantErr(t, err, domain.ErrMFAUnavailable)
+	if e.svc.enrollmentOpen() {
+		t.Fatal("enrollment still open")
+	}
+}
+
 // Without the second factor configured in the service, its operations are refused.
 func TestWithoutMFA(t *testing.T) {
 	ctx := context.Background()

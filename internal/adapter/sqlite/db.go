@@ -26,10 +26,11 @@ type DB struct {
 }
 
 // Open opens (creating if needed) the database at path, enables WAL, foreign keys,
-// busy_timeout=5000 and synchronous=NORMAL, and applies pending migrations.
+// busy_timeout=5000, synchronous=NORMAL and secure_delete (the keys of a deleted account must
+// not linger in free pages), and applies pending migrations.
 func Open(ctx context.Context, path string) (*DB, error) {
 	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" +
-		"&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+		"&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(1)"
 	sdb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open %q: %w", path, err)
@@ -106,6 +107,10 @@ func (d *DB) migrate(ctx context.Context) error {
 	var current int
 	if err := d.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
 		return fmt.Errorf("sqlite: read user_version: %w", err)
+	}
+	// Opening a newer schema could ignore a protection this version does not know about.
+	if last := migs[len(migs)-1].version; current > last {
+		return fmt.Errorf("sqlite: the database has schema %d and this version knows up to %d: use a newer version", current, last)
 	}
 	for _, m := range migs {
 		if m.version <= current {

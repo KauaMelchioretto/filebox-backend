@@ -99,8 +99,8 @@ A conta só some da administração quando não resta arquivo.
 
 **Os backups antigos não são alterados.** Neles a conta continua inteira, e os documentos podem ser lidos por
 quem tiver a senha ou a chave de recuperação da época. Defina um prazo de retenção (sugestão: 30 dias),
-apague os backups vencidos e informe esse prazo a quem pedir a exclusão. No banco atual, restos das linhas
-apagadas podem ficar em páginas livres do SQLite até um `VACUUM`, com o serviço parado.
+apague os backups vencidos e informe esse prazo a quem pedir a exclusão. No banco atual as chaves
+apagadas são sobrescritas (`secure_delete`).
 
 O administrador definido em `FILEBOX_ADMIN_NICKNAME` não pode ser inativado nem excluído enquanto estiver no `.env`.
 
@@ -156,9 +156,12 @@ SELECT (SELECT count(*) FROM mfa_factors) AS fatores,
 * **Qualquer valor diferente de zero:** volte somente para uma versão que já tenha o 2FA e a gestão de
   contas (v0.5, esquema 6, ou posterior). Se não houver uma boa, feche o acesso externo, corrija e implante.
 
-O motivo: a v0.4 abre o banco novo **sem erro nem aviso** e ignora o que não conhece. No ensaio, ela deu
-sessão completa, só com a senha, a uma conta com 2FA, a um administrador com 2FA, a um cadastro pendente e a
-uma conta inativa. O fator continua no banco e volta a ser exigido pela versão nova, mas o acesso já aconteceu.
+O motivo: a v0.4 abre o banco novo sem erro e desconhece fatores e estados. Por segurança, as chaves das
+contas com 2FA, com cadastro pendente ou inativas ficam gravadas num formato que ela recusa: essas pessoas
+recebem `401`, mesmo com a senha certa, até a versão nova voltar. As demais entram normalmente. Duas lacunas
+continuam: um administrador que nunca ativou o 2FA entra só com a senha, mesmo com `REQUIRE_ADMIN=on`, e contas
+criadas pela v0.4 não passam pelo assistente até o retorno. A partir da v0.5, um binário recusa iniciar sobre um
+esquema mais novo que o dele.
 
 Um `git revert` na `main` também implanta o código antigo sozinho. Após a fase 1, ponha `TVBOX_DEPLOY=false`
 antes de reverter e retire da box os binários e as imagens anteriores ao 2FA.
@@ -177,18 +180,19 @@ corrigido, um código já aceito "no futuro" bloqueia os seguintes até o relóg
 
 ## Ensaio
 
-Feito em 24/12/2026 no Windows/amd64, com dados sintéticos, os binários de `fd85e48` (v0.4) e `375cb7d`
-(v0.5 antes da integração da gestão de contas), e a exclusão acionada pela camada de dados.
+Feito em 24/12/2026 no Windows/amd64, com dados sintéticos e os binários de `fd85e48` (v0.4) e deste branch
+(v0.5): 99 verificações. A exclusão e a inativação por HTTP são cobertas por `internal/e2e` (ADM01 a ADM06).
 
 | Ensaio | Resultado |
 |---|---|
 | Banco da v0.4, encerrada à força com `-wal` pendente, aberto pela v0.5 e reaberto | Usuários, papéis, cotas, credenciais e conteúdo iguais; contas antigas opcionais; reabrir não altera o banco |
 | v0.4 sobre o esquema 6, sem fator, corte ou conta bloqueada | Lê, grava, exclui, converte e cadastra; a v0.5 reabre |
-| Chave ausente, trocada ou só com outra versão | `503` para quem tem 2FA, sem sessão; demais contas entram; a chave certa restaura o acesso |
+| Chave ausente, trocada ou só com outra versão | `503` para quem tem 2FA, sem sessão; demais contas entram; a chave certa restaura o acesso. Trocada sob o mesmo número, o log avisa e a matrícula fecha |
 | Rotação da versão 1 para a 2 | Fatores cifrados de novo; o banco atual abre só com a 2 e o backup antigo ainda exige a 1 |
 | Cópia restaurada | Documentos iguais; reserva já usada e conta excluída voltam |
 | Políticas desligadas com fatores ativos | Nenhuma conta protegida é liberada |
-| v0.4 sobre banco com fatores | **Aceita só a senha.** Fatores, corte e auditoria ficam intactos |
+| v0.4 sobre banco com fatores | Recusa (`401`) conta com 2FA, administrador com 2FA, cadastro pendente e conta inativa. Fatores, corte e auditoria ficam intactos |
+| Esquema mais novo que o binário | Não inicia |
 | Logs e banco | Nenhuma senha, token, chave, segredo, código ou nome de arquivo em claro |
 
 O binário Linux/ARM64 (`-trimpath -ldflags "-s -w"`) passou de 13,57 MB para 13,83 MB. Memória e tempo no

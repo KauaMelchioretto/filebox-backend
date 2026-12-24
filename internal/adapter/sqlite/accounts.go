@@ -67,9 +67,12 @@ func (r *AccountRepo) changeStatus(ctx context.Context, id string, status domain
 			}
 		}
 		if status == domain.UserDeleting {
-			if err := eraseAccount(ctx, tx, id, e.At); err != nil {
-				return err
-			}
+			err = eraseAccount(ctx, tx, id, e.At)
+		} else {
+			err = guardKeys(ctx, tx, id)
+		}
+		if err != nil {
+			return err
 		}
 		e.TargetUserID, e.Result = id, domain.AuditResultOK
 		return insertAudit(ctx, tx, e)

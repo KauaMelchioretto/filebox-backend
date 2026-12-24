@@ -23,6 +23,9 @@ type Cleaner struct {
 	clock    Clock
 	log      *slog.Logger
 	wake     chan struct{}
+	// InUse, when set before Run, reports a blob that a running job may still write. Its entry
+	// stays in the queue, so a crash right after the write still leads to its removal.
+	InUse func(blobID string) bool
 }
 
 // NewCleaner returns a Cleaner that does nothing until Run.
@@ -66,6 +69,10 @@ func (c *Cleaner) clean(ctx context.Context) error {
 		tried := false
 		for _, b := range batch {
 			if failed[b.BlobID] {
+				continue
+			}
+			if c.InUse != nil && c.InUse(b.BlobID) {
+				failed[b.BlobID] = true
 				continue
 			}
 			tried = true

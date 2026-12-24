@@ -474,3 +474,18 @@ func TestUploadDoesNotLeakGoroutines(t *testing.T) {
 	}
 	checkNoGoroutineLeak(t, base)
 }
+
+// A request that was already authenticated when the account was blocked can still create a
+// ticket after the revocation.
+func TestTicketOfInactiveOwner(t *testing.T) {
+	ctx := context.Background()
+	e := newDocEnv(Limits{TicketTTL: time.Minute, DefaultMaxDocuments: 10})
+	users := newFakeUsers()
+	e.svc.Users = users
+	wantErr(t, users.Create(ctx, domain.User{ID: aliceSession.UserID, Nickname: "alice", Status: domain.UserInactive}), nil)
+	v := e.upload(t, aliceSession, "a", []byte("data"))
+	ticket, _, err := e.svc.CreateTicket(ctx, aliceSession, v.ID)
+	wantErr(t, err, nil)
+	_, err = e.svc.OpenTicket(ctx, ticket, false)
+	wantErr(t, err, domain.ErrNotFound)
+}

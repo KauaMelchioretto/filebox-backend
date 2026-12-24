@@ -86,6 +86,19 @@ func TestCSV01Rectangular(t *testing.T) {
 	if err := spreadsheet([]byte("001,Olá\n-5,=1+1"), &x); err != nil {
 		t.Fatal(err)
 	}
+	// The way back guesses the separator, so text with ';' must be quoted.
+	var csv, again bytes.Buffer
+	parts := workbookPartsForTest(`<row><c t="str"><v>a;b</v></c><c t="str"><v>c</v></c></row>`)
+	if _, err := (Engine{}).Convert(t.Context(), "xlsx", xlsxArchive(t, parts, -1), new(0), &csv); err != nil {
+		t.Fatal(err)
+	}
+	if err := spreadsheet(csv.Bytes(), &again); err != nil {
+		t.Fatal(err)
+	}
+	var back bytes.Buffer
+	if _, err := (Engine{}).Convert(t.Context(), "xlsx", again.Bytes(), new(0), &back); err != nil || back.String() != "\"a;b\",c\r\n" {
+		t.Fatal(back.String(), err)
+	}
 	var result bytes.Buffer
 	if _, err := (Engine{}).Convert(t.Context(), "xlsx", x.Bytes(), new(0), &result); err != nil || result.String() != "001,Olá\r\n-5,'=1+1\r\n" {
 		t.Fatal(result.String(), err)

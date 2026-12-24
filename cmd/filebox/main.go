@@ -263,6 +263,7 @@ func run(log *slog.Logger) error {
 	}
 	accounts := sqlite.NewAccountRepo(db)
 	cleaner := app.NewCleaner(accounts, blobs, clock, log)
+	cleaner.InUse, conversions.OnDone = conversions.Writing, cleaner.Wake
 	admin := &app.AdminService{
 		Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock,
 		Authorizer: auth, MFA: factors,
