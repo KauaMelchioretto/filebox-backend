@@ -144,6 +144,9 @@ type SessionStore interface {
 	// may wipe it when done.
 	Get(token string) (domain.Session, error)
 	Delete(token string)
+	// SetReauth records a fresh full authentication at at; recovery tells that a recovery code
+	// was used. Unknown tokens are ignored.
+	SetReauth(token string, at time.Time, recovery bool)
 	// DeleteUser revokes every session of userID except the one of exceptToken ("" keeps
 	// none) and returns how many it revoked.
 	DeleteUser(userID, exceptToken string) int
@@ -154,6 +157,9 @@ type TicketStore interface {
 	Create(t domain.Ticket) (string, error)
 	// Take returns and removes the ticket; domain.ErrNotFound when unknown, used or expired.
 	Take(ticket string) (domain.Ticket, error)
+	// DeleteUser and DeleteDocument revoke unused tickets and return how many.
+	DeleteUser(userID string) int
+	DeleteDocument(userID, documentID string) int
 }
 
 // Clock lets tests control time.

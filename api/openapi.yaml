@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Filebox API
-  version: 0.4.0
+  version: 0.5.0
   summary: Encrypted, compressed personal document storage designed for low-end ARM boxes.
   description: |
     Filebox stores documents per user. Every document is compressed (zstd) and then
@@ -17,6 +17,12 @@ info:
       answer `404 Not Found`: the API never confirms that another user's id exists.
     * Uploads may be sent already compressed by the client (`gzip` or `zstd`), which
       is the fastest path on a 100 Mbit/s link. The server always stores zstd.
+    * An account may have a second factor (TOTP). After a valid password the login answers one
+      of three states: `authenticated`, `mfa_required` or `enrollment_required`. Only the first
+      carries an access token. A `challenge_token` is never accepted as a Bearer token.
+    * `401` with code `unauthorized` means the session ended; `invalid_credentials` means a
+      wrong password and does not end the session it was sent with.
+    * Every `code` field takes a six-digit TOTP code or a single-use recovery code.
     * Requests are limited per client IP. Over the limit, any `/v1` endpoint answers
       `429` with code `too_many_requests` and `Retry-After` in seconds. Allowed CORS
       origins can read both, and CORS preflights do not count towards the limit.
@@ -89,6 +95,7 @@ paths:
               schema: { $ref: "#/components/schemas/RegisteredUser" }
         "400": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
   /v1/auth/recover:
     post:
       tags: [auth]
@@ -127,12 +134,14 @@ paths:
             schema: { $ref: "#/components/schemas/Credentials" }
       responses:
         "200":
-          description: Authenticated.
+          description: Password accepted; `status` tells what comes next.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Token" }
+              schema: { $ref: "#/components/schemas/LoginResult" }
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
         "429":
           description: Too many failed attempts for this nickname.
           headers:
@@ -142,6 +151,110 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
+  /v1/auth/mfa/enroll/start:
+    post:
+      tags: [auth]
+      operationId: startMfaEnrollment
+      summary: Start configuring (or replacing) the authenticator
+      description: |
+        Without a session, send the `challenge_token` of an `enrollment_required` answer and
+        nothing else. With a session, send `password`, plus `code` when a factor is already
+        active: the new authenticator replaces it on confirmation. `code` may be left out for
+        ten minutes after signing in with a recovery code. Starting again discards the previous
+        unconfirmed secret. The secret is shown only here.
+      security: [{}, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaEnrollStart" }
+      responses:
+        "200":
+          description: Pending configuration.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MfaEnrollment" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "410": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /v1/auth/mfa/enroll/confirm:
+    post:
+      tags: [auth]
+      operationId: confirmMfaEnrollment
+      summary: Activate the authenticator with its first code
+      description: |
+        Activates the factor once, revokes every session, challenge and unused ticket of the
+        account and returns a new session with ten recovery codes, shown only here.
+      security: [{}, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaEnrollConfirm" }
+      responses:
+        "200":
+          description: Factor active; a new session was issued.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MfaActivated" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "410": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /v1/auth/mfa/verify:
+    post:
+      tags: [auth]
+      operationId: verifyMfa
+      summary: Finish a login with the second factor
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaVerify" }
+      responses:
+        "200":
+          description: Authenticated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MfaVerified" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "410": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /v1/auth/reauthenticate:
+    post:
+      tags: [auth]
+      operationId: reauthenticate
+      summary: Confirm the password (and factor) of the current session
+      description: Required within the last five minutes by destructive administrative actions.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Reauthentication" }
+      responses:
+        "200":
+          description: Confirmed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReauthenticationResult" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
   /v1/auth/logout:
     post:
       tags: [auth]
@@ -203,6 +316,65 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/TooManyAttempts" }
+
+  /v1/me/mfa/reminder/snooze:
+    post:
+      tags: [auth]
+      operationId: snoozeMfaReminder
+      summary: Postpone the second factor reminder
+      description: The server picks the next date (seven days).
+      responses:
+        "200":
+          description: Postponed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MfaReminder" }
+        "401": { $ref: "#/components/responses/Problem" }
+  /v1/me/mfa/recovery-codes/regenerate:
+    post:
+      tags: [auth]
+      operationId: regenerateMfaRecoveryCodes
+      summary: Replace every recovery code of the second factor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Reauthentication" }
+      responses:
+        "201":
+          description: New codes, shown only here.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MfaRecoveryCodes" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /v1/me/mfa/disable:
+    post:
+      tags: [auth]
+      operationId: disableMfa
+      summary: Turn off the second factor
+      description: |
+        Refused with `mfa_required_by_policy` for accounts that must have one. Revokes the
+        other sessions and schedules the reminder.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Reauthentication" }
+      responses:
+        "204": { description: Disabled. }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
 
   /v1/documents:
     get:
@@ -351,6 +523,7 @@ paths:
               required: [target_format]
               properties:
                 target_format: { $ref: "#/components/schemas/ConversionTarget" }
+                sheet: { type: integer, minimum: 0, description: "XLSX only: `index` of the worksheet; required when more than one is visible." }
       responses:
         "202":
           description: Queued for processing.
@@ -367,6 +540,25 @@ paths:
         "413": { $ref: "#/components/responses/Problem" }
         "422": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
+  /v1/documents/{id}/sheets:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags: [conversions]
+      operationId: listDocumentSheets
+      summary: Visible worksheets of a stored XLSX
+      responses:
+        "200":
+          description: Worksheets that can be exported.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SheetList" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
   /v1/conversions/{id}:
     parameters:
       - name: id
@@ -418,6 +610,32 @@ paths:
                         max_bytes: { type: integer, format: int64 }
                         available: { type: boolean }
         "401": { $ref: "#/components/responses/Problem" }
+  /v1/convert/sheets:
+    post:
+      tags: [conversions]
+      operationId: listFileSheets
+      summary: Visible worksheets of an XLSX sent in the request
+      description: The file is not stored.
+      parameters:
+        - { name: name, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 255 } }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Worksheets that can be exported.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SheetList" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
   /v1/convert:
     post:
       tags: [conversions]
@@ -440,7 +658,14 @@ paths:
         - name: target
           in: query
           required: true
-          schema: { type: string, enum: [png, jpeg, xlsx, pdf, md, html] }
+          schema: { $ref: "#/components/schemas/ConversionTarget" }
+        - name: sheet
+          in: query
+          required: false
+          description: |
+            XLSX only: `index` of the worksheet. Required (422 `sheet_required`) when more
+            than one is visible.
+          schema: { type: integer, minimum: 0 }
       requestBody:
         required: true
         content:
@@ -452,6 +677,9 @@ paths:
           headers:
             Content-Disposition:
               description: Attachment with the converted name, such as `relatorio.pdf`.
+              schema: { type: string }
+            X-Conversion-Warnings:
+              description: Comma-separated codes of `ConversionWarnings`; absent without warnings.
               schema: { type: string }
           content:
             application/octet-stream:
@@ -678,6 +906,22 @@ paths:
         "401": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
   /v1/admin/users/{id}:
+    get:
+      tags: [admin]
+      operationId: getUser
+      summary: One user's administrative data
+      description: Answers 404 once a requested deletion has finished.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "200":
+          description: The user.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
     patch:
       tags: [admin]
       operationId: updateUserQuota
@@ -701,6 +945,105 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminUser" }
         "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users/{id}/deactivate:
+    post:
+      tags: [admin]
+      operationId: deactivateUser
+      summary: Block an account, keeping its data
+      description: |
+        Revokes sessions, challenges, tickets and uploads at once. Needs a recent authentication.
+        Repeating it has no effect.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "200":
+          description: Inactive.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users/{id}/activate:
+    post:
+      tags: [admin]
+      operationId: activateUser
+      summary: Unblock an account
+      description: |
+        The user signs in again; nothing revoked is restored.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "200":
+          description: Active.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users/{id}/deletion:
+    post:
+      tags: [admin]
+      operationId: deleteUser
+      summary: Delete an account and everything it stores
+      description: |
+        Access ends and keys are wiped before the answer. Files are removed in the background:
+        poll `GET /v1/admin/users/{id}` until it answers 404. Sending it again retries.
+        Needs a recent authentication.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserDeletion" }
+      responses:
+        "202":
+          description: Deletion started.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users/{id}/documents:
+    get:
+      tags: [admin]
+      operationId: listUserDocuments
+      summary: A user's documents without private metadata
+      description: Names, types and checksums are encrypted with the owner's key and are not available.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "200":
+          description: Documents, newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminDocumentList" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /v1/admin/users/{id}/documents/{document_id}:
+    delete:
+      tags: [admin]
+      operationId: deleteUserDocument
+      summary: Delete one document of a user
+      description: |
+        A document of another owner is 404. Copies that share its content are kept.
+        Needs a recent authentication.
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+        - { name: document_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "204": { description: Deleted. }
         "401": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
@@ -755,7 +1098,7 @@ components:
   schemas:
     ConversionTarget:
       type: string
-      enum: [png, jpeg, xlsx, pdf, md, html]
+      enum: [png, jpeg, xlsx, csv, pdf, md, html]
     Conversion:
       type: object
       required: [id, source_document_id, target_format, status, created_at]
@@ -773,7 +1116,27 @@ components:
         error_code:
           type: string
           description: Present on failure. Submit a new job to retry.
-          enum: [invalid_file, limit_exceeded, authorization_expired, source_not_found, quota_exceeded, insufficient_storage, timeout, converter_unavailable, conversion_failed]
+          enum: [invalid_file, limit_exceeded, authorization_expired, source_not_found, quota_exceeded, insufficient_storage, timeout, converter_unavailable, conversion_failed, password_protected, formula_without_cache, no_visible_sheet, sheet_not_found, sheet_hidden, empty_sheet, sheet_required]
+        warnings: { $ref: "#/components/schemas/ConversionWarnings" }
+    ConversionWarnings:
+      type: array
+      description: What the conversion changed or could not keep.
+      items:
+        type: string
+        enum: [formatting_lost, formula_cached_values, formula_text_escaped, hidden_rows_or_columns_included]
+    SheetList:
+      type: object
+      required: [sheets, hidden_sheets]
+      properties:
+        sheets:
+          type: array
+          items:
+            type: object
+            required: [index, name]
+            properties:
+              index: { type: integer, minimum: 0, description: Position in the workbook. }
+              name: { type: string }
+        hidden_sheets: { type: integer, minimum: 0, description: Hidden worksheets; they are never exported. }
     RecoveryKeyValue:
       type: string
       description: |
@@ -789,9 +1152,15 @@ components:
       allOf:
         - $ref: "#/components/schemas/User"
         - type: object
-          required: [recovery_key]
+          required: [recovery_key, status]
           properties:
             recovery_key: { $ref: "#/components/schemas/RecoveryKeyValue" }
+            status:
+              type: string
+              enum: [registered, enrollment_required]
+              description: With `enrollment_required` the account must configure the second factor first.
+            challenge_token: { type: string, description: Present with enrollment_required. }
+            expires_in: { type: integer, description: Seconds; present with enrollment_required. }
     RecoverRequest:
       type: object
       required: [nickname, recovery_key, new_password]
@@ -807,12 +1176,136 @@ components:
       properties:
         current_password: { type: string }
         new_password: { type: string, minLength: 8, maxLength: 128 }
+        code: { type: string, description: TOTP or recovery code; required when a factor is active. }
     PasswordConfirmation:
       type: object
       required: [password]
       additionalProperties: false
       properties:
         password: { type: string }
+        code: { type: string, description: TOTP or recovery code; required when a factor is active. }
+    Reauthentication:
+      type: object
+      required: [password]
+      additionalProperties: false
+      properties:
+        password: { type: string }
+        code: { type: string, description: TOTP or recovery code; required when a factor is active. }
+    ReauthenticationResult:
+      type: object
+      required: [valid_until]
+      properties:
+        valid_until: { type: string, format: date-time }
+    LoginResult:
+      oneOf:
+        - $ref: "#/components/schemas/Authenticated"
+        - $ref: "#/components/schemas/LoginChallenge"
+    Authenticated:
+      allOf:
+        - $ref: "#/components/schemas/Token"
+        - type: object
+          required: [status]
+          properties:
+            status: { type: string, enum: [authenticated] }
+    LoginChallenge:
+      type: object
+      required: [status, challenge_token, expires_in]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [enrollment_required, mfa_required] }
+        challenge_token: { type: string, description: Opaque; valid only for the step named by status. }
+        expires_in: { type: integer, minimum: 0, description: Seconds. }
+    MfaEnrollStart:
+      type: object
+      additionalProperties: false
+      properties:
+        challenge_token: { type: string }
+        password: { type: string }
+        code: { type: string }
+    MfaEnrollment:
+      type: object
+      required: [enrollment_id, secret, otpauth_uri, issuer, account, expires_in]
+      properties:
+        enrollment_id: { $ref: "#/components/schemas/Id" }
+        secret: { type: string, description: Base32 key for manual entry. }
+        otpauth_uri: { type: string }
+        issuer: { type: string, enum: [Filebox] }
+        account: { type: string }
+        expires_in: { type: integer, minimum: 0 }
+    MfaEnrollConfirm:
+      type: object
+      required: [enrollment_id, code]
+      additionalProperties: false
+      properties:
+        challenge_token: { type: string, description: Needed without a session. }
+        enrollment_id: { $ref: "#/components/schemas/Id" }
+        code: { type: string, pattern: "^[0-9]{6}$" }
+    MfaActivated:
+      allOf:
+        - $ref: "#/components/schemas/Authenticated"
+        - $ref: "#/components/schemas/MfaRecoveryCodes"
+    MfaRecoveryCodes:
+      type: object
+      required: [recovery_codes]
+      properties:
+        recovery_codes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items: { type: string, pattern: "^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$" }
+    MfaVerify:
+      type: object
+      required: [challenge_token, code]
+      additionalProperties: false
+      properties:
+        challenge_token: { type: string }
+        code: { type: string }
+    MfaVerified:
+      allOf:
+        - $ref: "#/components/schemas/Authenticated"
+        - type: object
+          required: [recovery_code_used]
+          properties:
+            recovery_code_used: { type: boolean }
+            recovery_codes_remaining: { type: integer, description: Present when a recovery code was used. }
+    MfaReminder:
+      type: object
+      required: [remind_after]
+      properties:
+        remind_after: { type: string, format: date-time }
+    MfaState:
+      type: object
+      required: [available, enabled, required, can_disable, reminder_due, confirmed_at, recovery_codes_remaining]
+      properties:
+        available: { type: boolean, description: New authenticators can be configured now. }
+        enabled: { type: boolean }
+        required: { type: boolean, description: The policy demands a factor for this account. }
+        can_disable: { type: boolean }
+        reminder_due: { type: boolean, description: Show the reminder in this session. }
+        confirmed_at: { type: [string, "null"], format: date-time }
+        recovery_codes_remaining: { type: [integer, "null"] }
+    UserDeletion:
+      type: object
+      required: [confirm_nickname]
+      additionalProperties: false
+      properties:
+        confirm_nickname: { type: string, description: The target's exact nickname. }
+    AdminDocumentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, owner_id, size, stored_size, created_at, shared]
+            properties:
+              id: { $ref: "#/components/schemas/Id" }
+              owner_id: { $ref: "#/components/schemas/Id" }
+              size: { type: integer, minimum: 0 }
+              stored_size: { type: integer, minimum: 0 }
+              created_at: { type: string, format: date-time }
+              shared: { type: boolean, description: Another document of the owner has the same content. }
     Id:
       type: string
       format: uuid
@@ -854,7 +1347,7 @@ components:
         revoked_at: { type: [string, "null"], format: date-time }
     AdminUser:
       type: object
-      required: [id, nickname, role, created_at, documents, stored_bytes, max_documents]
+      required: [id, nickname, role, created_at, documents, stored_bytes, max_documents, status, mfa_enabled, managed_by_environment, pending_files]
       properties:
         id: { $ref: "#/components/schemas/Id" }
         nickname: { type: string }
@@ -863,6 +1356,10 @@ components:
         documents: { type: integer }
         stored_bytes: { type: integer }
         max_documents: { type: [integer, "null"], description: null = default quota. }
+        status: { type: string, enum: [active, inactive, deleting] }
+        mfa_enabled: { type: boolean }
+        managed_by_environment: { type: boolean, description: Defined in the server configuration; cannot be deactivated or deleted. }
+        pending_files: { type: integer, minimum: 0, description: Files still to remove while status is deleting. }
     Health:
       type: object
       required: [status]
@@ -914,8 +1411,9 @@ components:
       allOf:
         - $ref: "#/components/schemas/User"
         - type: object
-          required: [usage, max_documents]
+          required: [usage, max_documents, mfa]
           properties:
+            mfa: { $ref: "#/components/schemas/MfaState" }
             usage: { $ref: "#/components/schemas/Usage" }
             max_documents: { type: [integer, "null"], description: "Effective document quota; null = unlimited." }
     Document:
@@ -1009,5 +1507,28 @@ components:
             - timeout
             - converter_unavailable
             - conversion_failed
+            - password_protected
+            - formula_without_cache
+            - no_visible_sheet
+            - sheet_not_found
+            - sheet_hidden
+            - empty_sheet
+            - sheet_required
+            - account_inactive
+            - account_deleting
+            - invalid_code
+            - mfa_code_required
+            - challenge_expired
+            - mfa_unavailable
+            - enrollment_unavailable
+            - mfa_already_enabled
+            - mfa_not_enabled
+            - mfa_required_by_policy
+            - mfa_enrollment_required
+            - reauthentication_required
+            - self_operation
+            - last_admin
+            - admin_managed_by_environment
+            - confirmation_mismatch
             - not_ready
             - internal

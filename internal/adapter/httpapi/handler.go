@@ -87,6 +87,10 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("PUT /v1/uploads/{id}/chunks/{index}", s.auth(s.putChunk))
 	mux.HandleFunc("POST /v1/uploads/{id}/complete", s.auth(s.completeUpload))
 
+	s.mfaRoutes(mux)
+	s.accountRoutes(mux)
+	s.sheetRoutes(mux)
+
 	var routes http.Handler = mux
 	if s.RateLimit != nil {
 		routes = s.RateLimit(mux)
@@ -123,11 +127,11 @@ func (s *server) cors(next http.Handler) http.Handler {
 			h := w.Header()
 			h.Add("Vary", "Origin")
 			h.Set("Access-Control-Allow-Origin", origin)
-			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Encoding, Content-Length, X-Content-SHA256, Retry-After, Location")
+			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Encoding, Content-Length, X-Content-SHA256, Retry-After, Location, X-Request-ID, X-Conversion-Warnings")
 			// Only a real preflight is answered here, before the rate limit. Any other OPTIONS
 			// goes on to the limiter and the router.
 			if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
-				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Encoding, X-Content-SHA256, X-Chunk-SHA256")
 				h.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
@@ -610,6 +614,10 @@ func writeProblem(w http.ResponseWriter, status int, code, title, detail string)
 func (s *server) fail(w http.ResponseWriter, err error) {
 	var status int
 	var code string
+	if st, c, ok := accountProblem(err); ok {
+		writeProblem(w, st, c, http.StatusText(st), err.Error())
+		return
+	}
 	switch {
 	case errors.Is(err, domain.ErrInvalidInput):
 		status, code = http.StatusBadRequest, "invalid_request"

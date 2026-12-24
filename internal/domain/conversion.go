@@ -18,6 +18,11 @@ type Conversion struct {
 	ID, OwnerID, SourceID, Target    string
 	Status, ErrorCode                string
 	CreatedAt, StartedAt, FinishedAt time.Time
+	// Sheet is the zero-based position of the exported worksheet; nil for other formats.
+	// Its name is private metadata and is never stored.
+	Sheet *int
+	// Warnings are stable codes about what the conversion changed or could not keep.
+	Warnings []string
 }
 
 const (

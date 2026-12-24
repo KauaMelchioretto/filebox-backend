@@ -110,6 +110,19 @@ func (st *SessionStore) lookup(k key, refresh bool) (domain.Session, error) {
 	return s, nil
 }
 
+// SetReauth records a fresh full authentication of the token's session.
+func (st *SessionStore) SetReauth(token string, at time.Time, recovery bool) {
+	k := hashToken(token)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if e, ok := st.m[k]; ok {
+		e.s.ReauthAt = at
+		if recovery {
+			e.s.RecoveryAt = at
+		}
+	}
+}
+
 // Delete revokes the token and wipes the session's DEK. Unknown tokens are ignored.
 func (st *SessionStore) Delete(token string) {
 	k := hashToken(token)
@@ -196,6 +209,32 @@ func (ts *TicketStore) Take(ticket string) (domain.Ticket, error) {
 		return domain.Ticket{}, fmt.Errorf("ticket expired: %w", domain.ErrNotFound)
 	}
 	return t, nil
+}
+
+// DeleteUser revokes the user's unused tickets, wiping their DEKs, and returns how many.
+func (ts *TicketStore) DeleteUser(userID string) int {
+	return ts.deleteWhere(func(t domain.Ticket) bool { return t.UserID == userID })
+}
+
+// DeleteDocument revokes the unused tickets of one of the user's documents.
+func (ts *TicketStore) DeleteDocument(userID, documentID string) int {
+	return ts.deleteWhere(func(t domain.Ticket) bool {
+		return t.UserID == userID && t.DocumentID == documentID
+	})
+}
+
+func (ts *TicketStore) deleteWhere(match func(domain.Ticket) bool) int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	n := 0
+	for k, t := range ts.m {
+		if match(t) {
+			zero(t.DEK)
+			delete(ts.m, k)
+			n++
+		}
+	}
+	return n
 }
 
 // Sweep removes expired tickets, wiping their DEKs.
