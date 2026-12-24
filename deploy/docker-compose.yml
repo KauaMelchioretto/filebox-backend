@@ -9,6 +9,8 @@ services:
       - "127.0.0.1:8081:8080"
     volumes:
       - ./data:/data
+      # Second factor keys, kept apart from the database. Never back them up together.
+      - ./secrets:/secrets:ro
     env_file: .env
     read_only: true
     cap_drop: [ALL]

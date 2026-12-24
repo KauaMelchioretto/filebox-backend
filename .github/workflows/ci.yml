@@ -64,7 +64,21 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Cross-compile linux/arm64
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/filebox ./cmd/filebox
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/filebox ./cmd/filebox
+          echo "Binário linux/arm64: $(stat -c %s /tmp/filebox) bytes" >> "$GITHUB_STEP_SUMMARY"
+
+  # Compilar não prova que roda: a arquitetura do tvbox também executa os testes.
+  test-arm64:
+    name: Test (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: go test
+        run: CGO_ENABLED=0 go test -count=1 ./...
 
   contract:
     name: OpenAPI lint

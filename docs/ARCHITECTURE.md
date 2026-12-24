@@ -15,12 +15,13 @@ internal/app           use cases + ports (interfaces); streams, never whole file
 internal/adapter/
   crypto               Argon2id password hashing, DEK wrapping, STREAM sealing, metadata sealing
   compress             zstd / gzip (github.com/klauspost/compress)
+  totp                 RFC 6238 authenticator profile (github.com/pquerna/otp)
   conversion           Go codecs and local Gotenberg client
-  sqlite               UserRepository, DocumentRepository (modernc.org/sqlite, pure Go, WAL)
+  sqlite               users, documents, factors, accounts, audit (modernc.org/sqlite, pure Go, WAL)
   blobstore            file-system BlobStore with atomic commit and free-space reporting
-  memstore             in-memory SessionStore and TicketStore
+  memstore             in-memory sessions, tickets, login challenges and pending enrollments
+  ratelimit            per-IP limits, with separate classes for passwords and second factors
   httpapi              net/http handlers implementing api/openapi.yaml
-internal/config        environment configuration
 ```
 
 Dependencies point inwards: adapters import `app` and `domain`; `app` imports only `domain`.
@@ -41,6 +42,71 @@ Dependencies point inwards: adapters import `app` and `domain`; `app` imports on
   it, sets the new password and rotates the recovery key atomically, and revokes all sessions;
   failures count in the per-nickname lock-out. Without password and recovery key the documents
   cannot be recovered — by design.
+
+## Account state (v0.5)
+
+Three independent things describe an account: its **state** (`active`, `inactive`, `deleting`), the
+**policy** (`mfa_required_at_signup`, fixed when the row is inserted) and its confirmed **factor**.
+
+* Every authenticated request reads the state and the role from SQLite. The in-memory session alone is
+  never enough. A trigger also refuses new documents of an owner that is not active, so an upload or a
+  conversion that was already running cannot publish.
+* `AccountLocks` serialises credential and state changes of one account. Password hashing happens
+  outside the lock; the user is read again under it and the operation is refused if anything changed.
+  The state changes first, then `Revoker` ends sessions, challenges, tickets and uploads.
+* A valid password of an inactive account answers `account_inactive`; a wrong one never reveals the state.
+
+## Second factor (v0.5)
+
+After a valid password one function decides the next step, for every kind of login:
+
+```
+account not active                                -> account_inactive
+confirmed factor                                  -> mfa_required
+required at signup, or admin with REQUIRE_ADMIN   -> enrollment_required
+otherwise                                         -> authenticated
+```
+
+* TOTP uses SHA-1, six digits, 30 s and a 160-bit secret. One interval on each side is accepted, but only
+  later than the last accepted one, which SQLite advances conditionally: a code works once, even across
+  concurrent requests or a restart. The activation code counts as used.
+* The secret is sealed with AES-256-GCM under a versioned **server key** kept outside the database, with
+  user and factor ids in the AAD. The highest version seals; start-up reseals the older ones. Without the
+  right key the login answers `mfa_unavailable` and never falls back to the password.
+* The ten recovery codes hold 80 random bits each; only their SHA-256 is stored, with the time of use.
+* Challenges are opaque, single-use and in memory (5 min to verify, 10 min to enroll, 5 attempts, 3 per
+  account, 1,000 in total). They carry the DEK the password opened and are never accepted as a Bearer
+  token. A pending enrollment also lives only in memory, so an old factor stays valid until the new one is
+  confirmed. Wrong codes lock the account on their own counter, which only an accepted factor resets.
+* Activating or replacing a factor revokes everything and issues one new session. Recovering the password
+  keeps the factor. The factor does not take part in the encryption of documents.
+* The signup cutoff is a row in `mfa_policy`, written once. A trigger applies it in the insert of the user,
+  so neither an old invite nor a race with the cutoff escapes it.
+
+A binary older than schema 5 ignores all of this and accepts the password alone. See
+[OPERACAO.md](OPERACAO.md#reversão) before going back.
+
+## Administration (v0.5)
+
+* `AdminAuthorizer` is the only access decision: active admin, current role, and the factor the policy
+  demands. Deactivating and deleting also need an authentication from the last five minutes.
+* The administrator sees ids, sizes and dates. Names, types and hashes are sealed with the owner's DEK and
+  there is no master key.
+* The last active admin is protected in the same SQL statement that changes the state, so two concurrent
+  requests cannot remove both. The administrator named in the environment cannot be deactivated or deleted,
+  and start-up neither reactivates nor recreates an account.
+* `admin_audit` stores ids, stable codes, UTC time and the request id, in the same transaction as the change.
+
+**Deleting an account takes two steps**, because SQLite and the disk cannot commit together:
+
+1. One transaction sets `deleting`, wipes the credentials and wrapped keys, removes factor, documents and
+   conversions, revokes unused invites and queues the blobs in `pending_blobs`. Access is over: the API
+   answers 202.
+2. `Cleaner` deletes the queued files at start-up, on demand and every minute. A blob leaves the queue only
+   after its file is gone; a failure moves it to the end. Repeating any step is harmless. The user row
+   disappears only when nothing is queued, and from then on `GET` answers 404.
+
+Deleting a document queues its blob only with the last reference.
 
 ## Deduplication (v0.3)
 
@@ -124,6 +190,11 @@ extension is visible in the job history. A sweep removes completed jobs after 24
   and deduplication pipeline. An encoder error fails the pipe even after partial writes.
   SQLite checks the source and quotas and commits the document and success together.
   Deleting either document later follows normal blob reference counting.
+* An XLSX exports one visible worksheet, chosen by its position in the workbook (`conversions.sheet`). The
+  parser streams the XML twice, first for the dimensions and then for the values, without temporary files or
+  evaluating formulas. The worksheet name is private metadata: it may be part of the sealed document name but
+  never reaches the database in clear, the log or the arguments of the child process. The output rules are in
+  the [README](../README.md#xlsx-para-csv).
 * At startup all sessions are gone. Before serving requests, Filebox removes stale
   parts and unpublished blobs from interrupted running jobs, then marks pending jobs
   failed with `authorization_expired`. A fresh request requires a new login.
