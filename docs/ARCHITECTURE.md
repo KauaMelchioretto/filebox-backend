@@ -31,6 +31,9 @@ Dependencies point inwards: adapters import `app` and `domain`; `app` imports on
 * Per user, a random 32-byte **DEK** encrypts everything the user stores.
 * `wrapped_key` = version `0x01` ‖ salt(16) ‖ nonce(12) ‖ AES-256-GCM(KEK, DEK, AAD=`filebox:dek:v1:` ‖ userID),
   where KEK = Argon2id(password, salt, configured params, 32 bytes).
+* In the database both wrapped keys of an account that is inactive, has a second factor or must enroll
+  start with an extra byte `0x05`. The repository removes it on reading. Releases before schema 5, which
+  know nothing of those states, refuse the unknown version, so a rollback cannot open these accounts.
 * The password hash used for login is a separate Argon2id PHC string with its own salt.
 * At login the DEK is unwrapped and kept **only in memory** in the session. A process restart
   logs everybody out; nobody can read stored documents without a password.
