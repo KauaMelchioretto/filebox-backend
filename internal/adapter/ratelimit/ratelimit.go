@@ -1,8 +1,10 @@
 // Package ratelimit provides a per-client-IP token bucket HTTP middleware.
 //
-// Each client IP gets two independent buckets: one for normal routes and a
+// Each client IP gets three independent buckets: one for normal routes, a
 // stricter one for the authentication routes (POST /v1/auth/login,
-// POST /v1/auth/register and POST /v1/auth/recover). IPv6 clients are grouped by /64 so a single host
+// POST /v1/auth/register and POST /v1/auth/recover) and one for the second
+// factor (POST /v1/auth/mfa/* and POST /v1/auth/reauthenticate), so that typing
+// codes does not use up the logins. IPv6 clients are grouped by /64 so a single host
 // cannot dodge the limit by rotating addresses inside its prefix. The
 // X-Forwarded-For header is honoured only when the TCP peer is a configured
 // trusted proxy, otherwise it is ignored to prevent spoofing.
@@ -24,6 +26,8 @@ const (
 	idleTTL = 10 * time.Minute
 	// defaultMaxEntries bounds the bucket map to avoid memory exhaustion.
 	defaultMaxEntries = 100_000
+	// mfaBurst is the bucket capacity for second factor routes.
+	mfaBurst = 10
 
 	problemBody = `{"type":"about:blank","title":"Too Many Requests","status":429,` +
 		`"code":"too_many_requests","detail":"rate limit exceeded"}`
@@ -36,7 +40,8 @@ type Config struct {
 	Rate float64
 	// Burst is the bucket capacity for normal routes.
 	Burst int
-	// AuthRate is the refill rate in tokens per second for auth routes.
+	// AuthRate is the refill rate in tokens per second for auth routes and, in
+	// their own bucket, for second factor routes.
 	// A value <= 0 disables limiting for the class.
 	AuthRate float64
 	// AuthBurst is the bucket capacity for auth routes.
@@ -47,9 +52,18 @@ type Config struct {
 	Now func() time.Time
 }
 
+// class groups routes that share a bucket.
+type class int
+
+const (
+	classNormal class = iota
+	classAuth
+	classMFA
+)
+
 type bucketKey struct {
 	client string
-	auth   bool
+	class  class
 }
 
 type bucket struct {
@@ -88,16 +102,13 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		auth := isAuthRoute(r)
-		rate, burst := l.cfg.Rate, l.cfg.Burst
-		if auth {
-			rate, burst = l.cfg.AuthRate, l.cfg.AuthBurst
-		}
+		class := routeClass(r)
+		rate, burst := l.classParams(class)
 		if rate <= 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
-		key := bucketKey{client: l.clientKey(r), auth: auth}
+		key := bucketKey{client: l.clientKey(r), class: class}
 		if ok, retry := l.allow(key, rate, burst); !ok {
 			writeLimited(w, retry)
 			return
@@ -117,16 +128,19 @@ func (l *Limiter) Sweep() {
 		if idle < idleTTL {
 			continue
 		}
-		rate, burst := l.classParams(k.auth)
+		rate, burst := l.classParams(k.class)
 		if rate <= 0 || b.tokens+idle.Seconds()*rate >= float64(burst) {
 			delete(l.buckets, k)
 		}
 	}
 }
 
-func (l *Limiter) classParams(auth bool) (float64, int) {
-	if auth {
+func (l *Limiter) classParams(c class) (float64, int) {
+	switch c {
+	case classAuth:
 		return l.cfg.AuthRate, l.cfg.AuthBurst
+	case classMFA:
+		return l.cfg.AuthRate, mfaBurst
 	}
 	return l.cfg.Rate, l.cfg.Burst
 }
@@ -177,15 +191,17 @@ func (l *Limiter) evictOldest() {
 	}
 }
 
-func isAuthRoute(r *http.Request) bool {
+func routeClass(r *http.Request) class {
 	if r.Method != http.MethodPost {
-		return false
+		return classNormal
 	}
-	switch r.URL.Path {
-	case "/v1/auth/login", "/v1/auth/register", "/v1/auth/recover":
-		return true
+	switch p := r.URL.Path; {
+	case p == "/v1/auth/login", p == "/v1/auth/register", p == "/v1/auth/recover":
+		return classAuth
+	case p == "/v1/auth/reauthenticate", strings.HasPrefix(p, "/v1/auth/mfa/"):
+		return classMFA
 	}
-	return false
+	return classNormal
 }
 
 func writeLimited(w http.ResponseWriter, wait time.Duration) {

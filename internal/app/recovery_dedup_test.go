@@ -109,12 +109,12 @@ func TestRecoverUserWithoutRecoveryKey(t *testing.T) {
 	_, err := e.svc.Recover(ctx, "alice", domain.NewRecoveryKey(), newPassword)
 	wantErr(t, err, domain.ErrInvalidCredentials)
 
-	_, sess := login(t, e, goodPassword)
-	_, err = e.svc.RegenerateRecoveryKey(ctx, sess, "wrong password")
+	tok, sess := login(t, e, goodPassword)
+	_, err = e.svc.RegenerateRecoveryKey(ctx, sess, tok, "wrong password", "")
 	wantErr(t, err, domain.ErrInvalidCredentials)
-	key, err := e.svc.RegenerateRecoveryKey(ctx, sess, goodPassword)
+	key, err := e.svc.RegenerateRecoveryKey(ctx, sess, tok, goodPassword, "")
 	wantErr(t, err, nil)
-	again, err := e.svc.RegenerateRecoveryKey(ctx, sess, goodPassword)
+	again, err := e.svc.RegenerateRecoveryKey(ctx, sess, tok, goodPassword, "")
 	wantErr(t, err, nil)
 	if _, err := e.svc.Recover(ctx, "alice", key, newPassword); !errors.Is(err, domain.ErrInvalidCredentials) {
 		t.Fatalf("replaced recovery key still works: %v", err)
@@ -132,9 +132,9 @@ func TestChangePassword(t *testing.T) {
 	tok, sess := login(t, e, goodPassword)
 	other, _ := login(t, e, goodPassword)
 
-	wantErr(t, e.svc.ChangePassword(ctx, sess, tok, "wrong password", newPassword), domain.ErrInvalidCredentials)
-	wantErr(t, e.svc.ChangePassword(ctx, sess, tok, goodPassword, "short"), domain.ErrInvalidInput)
-	wantErr(t, e.svc.ChangePassword(ctx, sess, tok, goodPassword, newPassword), nil)
+	wantErr(t, e.svc.ChangePassword(ctx, sess, tok, "wrong password", newPassword, ""), domain.ErrInvalidCredentials)
+	wantErr(t, e.svc.ChangePassword(ctx, sess, tok, goodPassword, "short", ""), domain.ErrInvalidInput)
+	wantErr(t, e.svc.ChangePassword(ctx, sess, tok, goodPassword, newPassword, ""), nil)
 
 	if _, err := e.svc.Authenticate(ctx, tok); err != nil {
 		t.Fatalf("current session revoked: %v", err)
