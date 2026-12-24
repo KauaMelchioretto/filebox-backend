@@ -49,8 +49,11 @@ func (g *testGrant) Grant(string) func() (domain.Session, error) {
 type testEngine func(context.Context, io.Writer) error
 
 func (testEngine) Supports(string) bool { return true }
-func (f testEngine) Convert(ctx context.Context, _ string, _ []byte, w io.Writer) error {
-	return f(ctx, w)
+func (f testEngine) Convert(ctx context.Context, _ string, _ []byte, _ *int, w io.Writer) ([]string, error) {
+	return nil, f(ctx, w)
+}
+func (testEngine) Sheets(context.Context, []byte) ([]Worksheet, error) {
+	panic("unexpected listing")
 }
 
 func TestFailedConversionNeverPublishes(t *testing.T) {
@@ -80,7 +83,7 @@ func TestFailedConversionNeverPublishes(t *testing.T) {
 				return nil
 			})
 			s := NewConversionService(e.svc, jobs, grant, engine)
-			_, err := s.Create(t.Context(), aliceSession, "token", doc.ID, "md")
+			_, err := s.Create(t.Context(), aliceSession, "token", doc.ID, "md", nil)
 			wantErr(t, err, nil)
 			expected := code
 			switch code {
@@ -116,10 +119,10 @@ func TestConversionQueueAndCrashRecovery(t *testing.T) {
 	jobs := &testConversions{}
 	s := NewConversionService(e.svc, jobs, &testGrant{}, testEngine(nil))
 	for range cap(s.queue) {
-		_, err := s.Create(t.Context(), aliceSession, "token", doc.ID, "md")
+		_, err := s.Create(t.Context(), aliceSession, "token", doc.ID, "md", nil)
 		wantErr(t, err, nil)
 	}
-	if _, err := s.Create(t.Context(), aliceSession, "token", doc.ID, "md"); !errors.Is(err, domain.ErrConversionQueueFull) {
+	if _, err := s.Create(t.Context(), aliceSession, "token", doc.ID, "md", nil); !errors.Is(err, domain.ErrConversionQueueFull) {
 		t.Fatal(err)
 	}
 	jobs.job.Status = domain.Running

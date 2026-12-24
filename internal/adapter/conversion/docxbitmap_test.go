@@ -364,7 +364,7 @@ func TestOfficeBitmaps(t *testing.T) {
 	defer srv.Close()
 	for code, want := range map[int]error{200: nil, 400: domain.ErrInvalidInput, 422: domain.ErrPayloadTooLarge, 500: domain.ErrConverterUnavailable} {
 		status = code
-		if err := (Engine{OfficeURL: srv.URL}).Convert(t.Context(), "docx", data, io.Discard); !errors.Is(err, want) {
+		if _, err := (Engine{OfficeURL: srv.URL}).Convert(t.Context(), "docx", data, nil, io.Discard); !errors.Is(err, want) {
 			t.Errorf("status %d: %v", code, err)
 		}
 	}
@@ -427,7 +427,7 @@ func TestOfficeKeepsOriginalWhenPreparationFails(t *testing.T) {
 		io.WriteString(w, "%PDF-1.7\n%%EOF\n")
 	}))
 	defer srv.Close()
-	if err := (Engine{OfficeURL: srv.URL}).Convert(t.Context(), "docx", data, io.Discard); err != nil {
+	if _, err := (Engine{OfficeURL: srv.URL}).Convert(t.Context(), "docx", data, nil, io.Discard); err != nil {
 		t.Error(err)
 	}
 }

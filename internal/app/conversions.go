@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"sort"
@@ -19,7 +20,7 @@ type ConversionRepository interface {
 	Pending(context.Context) ([]domain.Conversion, error)
 	Start(context.Context, domain.Conversion, time.Time) (bool, error)
 	Fail(context.Context, domain.Conversion, string, time.Time) error
-	Complete(ctx context.Context, doc domain.Document, defaultLimit int, quota int64, now time.Time) error
+	Complete(ctx context.Context, doc domain.Document, defaultLimit int, quota int64, now time.Time, warnings []string) error
 	Prune(context.Context, time.Time) error
 }
 
@@ -29,7 +30,40 @@ type ConversionGrants interface {
 
 type Converter interface {
 	Supports(source string) bool
-	Convert(ctx context.Context, source string, data []byte, dst io.Writer) error
+	Convert(ctx context.Context, source string, data []byte, sheet *int, dst io.Writer) ([]string, error)
+	Sheets(ctx context.Context, data []byte) ([]Worksheet, error)
+}
+
+// Worksheet.Index counts all workbook tabs, including charts and hidden sheets.
+// The engine omits the names of hidden worksheets.
+type Worksheet struct {
+	Index  int    `json:"index"`
+	Name   string `json:"name"`
+	Hidden bool   `json:"hidden,omitempty"`
+}
+
+func selectSheet(sheets []Worksheet, index *int) (Worksheet, int, error) {
+	var chosen *Worksheet
+	visible := 0
+	for _, sh := range sheets {
+		if !sh.Hidden {
+			visible++
+		}
+		if index == nil && !sh.Hidden || index != nil && *index == sh.Index {
+			chosen = &sh
+		}
+	}
+	switch {
+	case visible == 0:
+		return Worksheet{}, 0, &ConversionFailedError{"no_visible_sheet", domain.ErrInvalidInput}
+	case index == nil && visible > 1:
+		return Worksheet{}, 0, &ConversionFailedError{"sheet_required", domain.ErrInvalidInput}
+	case chosen == nil:
+		return Worksheet{}, 0, &ConversionFailedError{"sheet_not_found", domain.ErrInvalidInput}
+	case chosen.Hidden:
+		return Worksheet{}, 0, &ConversionFailedError{"sheet_hidden", domain.ErrInvalidInput}
+	}
+	return *chosen, visible, nil
 }
 
 type conversionFormat struct {
@@ -38,6 +72,7 @@ type conversionFormat struct {
 }
 
 var formats = map[string]conversionFormat{
+	"xlsx": {"csv", "text/csv; charset=utf-8", 4 << 20},
 	"jpeg": {"png", "image/png", 6 << 20},
 	"png":  {"jpeg", "image/jpeg", 6 << 20},
 	"csv":  {"xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 2 << 20},
@@ -119,12 +154,15 @@ func (s *ConversionService) Targets(ctx context.Context, sess domain.Session, id
 	return []string{f.target}, nil
 }
 
-func (s *ConversionService) Create(ctx context.Context, sess domain.Session, token, id, target string) (domain.Conversion, error) {
+func (s *ConversionService) Create(ctx context.Context, sess domain.Session, token, id, target string, sheet *int) (domain.Conversion, error) {
 	doc, err := s.docs.Get(ctx, sess, id)
 	if err != nil {
 		return domain.Conversion{}, err
 	}
-	_, f, err := s.format(doc)
+	if sheet != nil && (*sheet < 0 || !strings.EqualFold(path.Ext(doc.Name), ".xlsx")) {
+		return domain.Conversion{}, domain.ErrInvalidInput
+	}
+	source, f, err := s.format(doc)
 	if errors.Is(err, domain.ErrConverterNotConfigured) && target != f.target {
 		return domain.Conversion{}, domain.ErrUnsupportedConversion
 	}
@@ -134,6 +172,17 @@ func (s *ConversionService) Create(ctx context.Context, sess domain.Session, tok
 	if target != f.target {
 		return domain.Conversion{}, domain.ErrUnsupportedConversion
 	}
+	if source == "xlsx" {
+		sheets, err := s.listStored(ctx, sess, id)
+		if err != nil {
+			return domain.Conversion{}, err
+		}
+		chosen, _, err := selectSheet(sheets, sheet)
+		if err != nil {
+			return domain.Conversion{}, err
+		}
+		sheet = &chosen.Index
+	}
 	// Reserve capacity before persisting. Only this producer can fill its slot.
 	select {
 	case s.slots <- struct{}{}:
@@ -142,13 +191,16 @@ func (s *ConversionService) Create(ctx context.Context, sess domain.Session, tok
 	}
 	j := domain.Conversion{
 		ID: domain.NewID(), OwnerID: sess.UserID, SourceID: id,
-		Target: target, Status: domain.Queued, CreatedAt: clockNow(s.docs.Clock),
+		Target: target, Sheet: sheet, Status: domain.Queued, CreatedAt: clockNow(s.docs.Clock),
 	}
 	if err := s.jobs.Enqueue(ctx, j); err != nil {
 		<-s.slots
 		return domain.Conversion{}, err
 	}
 	s.queue <- conversionTask{j, s.sessions.Grant(token)}
+	if j.Sheet != nil {
+		j.Sheet = new(*j.Sheet)
+	}
 	return j, nil
 }
 
@@ -294,14 +346,141 @@ func (e *ConversionFailedError) Unwrap() error { return e.Err }
 type DirectConversion struct {
 	Name, MimeType string
 	Data           []byte
+	Warnings       []string
 }
 
-// ConvertDirect converts a file sent in the request and returns the result.
-// Neither the input nor the output is stored or logged. size is the declared
-// length, or -1 when unknown.
-func (s *ConversionService) ConvertDirect(ctx context.Context, name, target string, size int64, body io.Reader) (DirectConversion, error) {
+// withEngine bounds both the number of bodies in memory and the wait for
+// the single codec slot. Load the body before taking that slot.
+func (s *ConversionService) withEngine(ctx context.Context, load func() ([]byte, error), work func(context.Context, []byte) error) error {
+	select {
+	case s.direct <- struct{}{}:
+		defer func() { <-s.direct }()
+	default:
+		return domain.ErrConversionQueueFull
+	}
+	data, err := load()
+	defer clear(data)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return &ConversionFailedError{"invalid_file", domain.ErrInvalidInput}
+	}
+	wait, stop := context.WithTimeout(ctx, directWait)
+	err = s.acquire(wait)
+	stop()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return domain.ErrConversionQueueFull
+	}
+	defer func() { <-s.busy }()
+	run, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	err = work(run, data)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if run.Err() != nil {
+		err = run.Err()
+	}
+	if err != nil {
+		return &ConversionFailedError{conversionCode(err), err}
+	}
+	return nil
+}
+
+func (s *ConversionService) DocumentSheets(ctx context.Context, sess domain.Session, id string) ([]Worksheet, error) {
+	// Ownership takes precedence even when the engine queue is full.
+	doc, err := s.docs.Get(ctx, sess, id)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(path.Ext(doc.Name), ".xlsx") {
+		return nil, domain.ErrUnsupportedConversion
+	}
+	return s.listStored(ctx, sess, id)
+}
+
+func (s *ConversionService) listStored(ctx context.Context, sess domain.Session, id string) ([]Worksheet, error) {
+	var sheets []Worksheet
+	err := s.withEngine(ctx, func() ([]byte, error) {
+		src, err := s.docs.Open(ctx, sess, id, false)
+		if err != nil {
+			return nil, err
+		}
+		_, _, data, err := s.readSource(src, "csv")
+		return data, err
+	}, func(run context.Context, data []byte) error {
+		var err error
+		sheets, err = s.engine.Sheets(run, data)
+		return err
+	})
+	return sheets, err
+}
+
+func directInput(body io.Reader, limit int64) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		data, err := io.ReadAll(io.LimitReader(body, limit+1))
+		if int64(len(data)) > limit {
+			return data, domain.ErrPayloadTooLarge
+		}
+		return data, err
+	}
+}
+
+func (s *ConversionService) FileSheets(ctx context.Context, name string, size int64, body io.Reader) ([]Worksheet, error) {
+	if err := domain.ValidateFileName(name); err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(path.Ext(name), ".xlsx") {
+		return nil, domain.ErrUnsupportedConversion
+	}
+	_, f, err := s.format(domain.DocumentView{Name: name, Size: max(size, 0)})
+	if err != nil {
+		return nil, err
+	}
+	var sheets []Worksheet
+	err = s.withEngine(ctx, directInput(body, f.maxInput), func(run context.Context, data []byte) error {
+		sheets, err = s.engine.Sheets(run, data)
+		return err
+	})
+	return sheets, err
+}
+
+func (s *ConversionService) sheetOutput(ctx context.Context, data []byte, index *int, name string) (*int, string, error) {
+	sheets, err := s.engine.Sheets(ctx, data)
+	if err != nil {
+		return nil, "", fmt.Errorf("list worksheets: %w", err)
+	}
+	chosen, count, err := selectSheet(sheets, index)
+	if err != nil {
+		return nil, "", err
+	}
+	if count > 1 {
+		suffix := strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 || r == '/' || r == '\\' {
+				return '_'
+			}
+			return r
+		}, chosen.Name)
+		stem := []rune(strings.TrimSuffix(name, ".csv"))
+		label := []rune(suffix)
+		const available = 255 - len(" - .csv")
+		label = label[:min(len(label), available-1)]
+		name = string(stem[:min(len(stem), available-len(label))]) + " - " + string(label) + ".csv"
+	}
+	return &chosen.Index, name, nil
+}
+
+// ConvertDirect returns an attachment without storing either file.
+func (s *ConversionService) ConvertDirect(ctx context.Context, name, target string, size int64, body io.Reader, sheet *int) (DirectConversion, error) {
 	if err := domain.ValidateFileName(name); err != nil {
 		return DirectConversion{}, err
+	}
+	if sheet != nil && (*sheet < 0 || !strings.EqualFold(path.Ext(name), ".xlsx")) {
+		return DirectConversion{}, domain.ErrInvalidInput
 	}
 	source, f, err := s.format(domain.DocumentView{Name: name, Size: max(size, 0)})
 	if errors.Is(err, domain.ErrConverterNotConfigured) && target != f.target {
@@ -313,51 +492,28 @@ func (s *ConversionService) ConvertDirect(ctx context.Context, name, target stri
 	if target != f.target {
 		return DirectConversion{}, domain.ErrUnsupportedConversion
 	}
-	select {
-	case s.direct <- struct{}{}:
-		defer func() { <-s.direct }()
-	default:
-		return DirectConversion{}, domain.ErrConversionQueueFull
-	}
-	data, err := io.ReadAll(io.LimitReader(body, f.maxInput+1))
-	defer clear(data)
+	result := DirectConversion{Name: outputName(name, f.target), MimeType: f.mime}
+	err = s.withEngine(ctx, directInput(body, f.maxInput), func(run context.Context, data []byte) error {
+		if source == "xlsx" {
+			sheet, result.Name, err = s.sheetOutput(run, data, sheet, result.Name)
+			if err != nil {
+				return err
+			}
+		}
+		var out bytes.Buffer
+		dst := &conversionWriter{w: &out, left: maxConversionOutput}
+		result.Warnings, err = s.engine.Convert(run, source, data, sheet, dst)
+		if dst.err != nil {
+			return dst.err
+		}
+		result.Data = out.Bytes()
+		return err
+	})
 	if err != nil {
+		clear(result.Data)
 		return DirectConversion{}, err
 	}
-	if int64(len(data)) > f.maxInput {
-		return DirectConversion{}, domain.ErrPayloadTooLarge
-	}
-	if len(data) == 0 {
-		return DirectConversion{}, &ConversionFailedError{"invalid_file", domain.ErrInvalidInput}
-	}
-	wait, stop := context.WithTimeout(ctx, directWait)
-	err = s.acquire(wait)
-	stop()
-	if err != nil {
-		if ctx.Err() != nil {
-			return DirectConversion{}, ctx.Err()
-		}
-		return DirectConversion{}, domain.ErrConversionQueueFull
-	}
-	defer func() { <-s.busy }()
-	run, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	var out bytes.Buffer
-	dst := &conversionWriter{w: &out, left: maxConversionOutput}
-	err = s.engine.Convert(run, source, data, dst)
-	if dst.err != nil {
-		err = dst.err
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			return DirectConversion{}, ctx.Err()
-		}
-		if run.Err() != nil {
-			err = run.Err()
-		}
-		return DirectConversion{}, &ConversionFailedError{conversionCode(err), err}
-	}
-	return DirectConversion{outputName(name, f.target), f.mime, out.Bytes()}, nil
+	return result, nil
 }
 
 func (s *ConversionService) convert(ctx context.Context, t conversionTask) error {
@@ -378,6 +534,19 @@ func (s *ConversionService) convert(ctx context.Context, t conversionTask) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.acquire(ctx); err != nil {
+		return err
+	}
+	defer func() { <-s.busy }()
+	sheet := t.job.Sheet
+	if source == "xlsx" {
+		sheet, in.Name, err = s.sheetOutput(ctx, data, sheet, in.Name)
+		if err != nil {
+			return err
+		}
+	}
+	// Publication follows EOF, which is sent only after warnings are ready.
+	var warnings []string
 	publish := func(ctx context.Context, d domain.Document) error {
 		current, err := s.authorize(t)
 		if err != nil {
@@ -385,7 +554,7 @@ func (s *ConversionService) convert(ctx context.Context, t conversionTask) error
 		}
 		clear(current.DEK)
 		limits := s.docs.Limits
-		return s.jobs.Complete(ctx, d, limits.DefaultMaxDocuments, limits.QuotaBytes, clockNow(s.docs.Clock))
+		return s.jobs.Complete(ctx, d, limits.DefaultMaxDocuments, limits.QuotaBytes, clockNow(s.docs.Clock), warnings)
 	}
 
 	// The upload only sees EOF after the converter exits successfully, even if
@@ -396,11 +565,8 @@ func (s *ConversionService) convert(ctx context.Context, t conversionTask) error
 	go func() {
 		defer close(done)
 		dst := &conversionWriter{w: pw, left: maxConversionOutput}
-		err := s.acquire(run)
-		if err == nil {
-			err = s.engine.Convert(run, source, data, dst)
-			<-s.busy
-		}
+		var err error
+		warnings, err = s.engine.Convert(run, source, data, sheet, dst)
 		if dst.err != nil {
 			err = dst.err
 		}
@@ -434,10 +600,14 @@ func (w *conversionWriter) Write(b []byte) (int, error) {
 }
 
 func conversionCode(err error) string {
+	var failed *ConversionFailedError
+	if errors.As(err, &failed) {
+		return failed.Code
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
-	case errors.Is(err, domain.ErrUnauthorized):
+	case errors.Is(err, domain.ErrUnauthorized), errors.Is(err, domain.ErrAccountInactive):
 		return "authorization_expired"
 	case errors.Is(err, domain.ErrNotFound):
 		return "source_not_found"
