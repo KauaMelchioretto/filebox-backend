@@ -293,7 +293,10 @@ paths:
         "204": { description: Password changed. }
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
   /v1/me/recovery-key:
     post:
       tags: [auth]
@@ -315,7 +318,10 @@ paths:
               schema: { $ref: "#/components/schemas/RecoveryKey" }
         "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/TooManyAttempts" }
+        "503": { $ref: "#/components/responses/Problem" }
 
   /v1/me/mfa/reminder/snooze:
     post:
@@ -1106,6 +1112,7 @@ components:
         id: { $ref: "#/components/schemas/Id" }
         source_document_id: { $ref: "#/components/schemas/Id" }
         target_format: { $ref: "#/components/schemas/ConversionTarget" }
+        sheet: { type: integer, minimum: 0, description: XLSX only. Position of the exported worksheet. }
         status: { type: string, enum: [queued, running, succeeded, failed] }
         created_at: { type: string, format: date-time }
         started_at: { type: string, format: date-time }
@@ -1159,8 +1166,8 @@ components:
               type: string
               enum: [registered, enrollment_required]
               description: With `enrollment_required` the account must configure the second factor first.
-            challenge_token: { type: string, description: Present with enrollment_required. }
-            expires_in: { type: integer, description: Seconds; present with enrollment_required. }
+            challenge_token: { type: string, description: "Usually present with enrollment_required. When missing, sign in to continue; no other invite is needed." }
+            expires_in: { type: integer, description: Seconds; present with challenge_token. }
     RecoverRequest:
       type: object
       required: [nickname, recovery_key, new_password]
