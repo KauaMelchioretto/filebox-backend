@@ -26,10 +26,11 @@ type DB struct {
 }
 
 // Open opens (creating if needed) the database at path, enables WAL, foreign keys,
-// busy_timeout=5000 and synchronous=NORMAL, and applies pending migrations.
+// busy_timeout=5000, synchronous=NORMAL and secure_delete (the keys of a deleted account must
+// not linger in free pages), and applies pending migrations.
 func Open(ctx context.Context, path string) (*DB, error) {
 	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" +
-		"&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+		"&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(1)"
 	sdb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open %q: %w", path, err)
@@ -107,6 +108,10 @@ func (d *DB) migrate(ctx context.Context) error {
 	if err := d.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
 		return fmt.Errorf("sqlite: read user_version: %w", err)
 	}
+	// Opening a newer schema could ignore a protection this version does not know about.
+	if last := migs[len(migs)-1].version; current > last {
+		return fmt.Errorf("sqlite: the database has schema %d and this version knows up to %d: use a newer version", current, last)
+	}
 	for _, m := range migs {
 		if m.version <= current {
 			continue
@@ -138,3 +143,25 @@ func (d *DB) apply(ctx context.Context, m migration) error {
 
 func toNanos(t time.Time) int64   { return t.UTC().UnixNano() }
 func fromNanos(n int64) time.Time { return time.Unix(0, n).UTC() }
+
+func (d *DB) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit: %w", err)
+	}
+	return nil
+}
+
+// flush moves the write-ahead log into the database file, so that what secure_delete erased is
+// gone from both and not only at the next automatic checkpoint. It is best effort: the change
+// itself is already committed, and a failed flush is repeated by that checkpoint.
+func (d *DB) flush(ctx context.Context) {
+	_, _ = d.sql.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+}

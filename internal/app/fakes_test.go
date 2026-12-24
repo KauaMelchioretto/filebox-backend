@@ -202,6 +202,7 @@ func (f *fakeSessions) Get(token string) (domain.Session, error) {
 func (f *fakeSessions) Delete(token string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	clear(f.m[token].DEK) // the store wipes its own copy
 	delete(f.m, token)
 }
 
@@ -211,11 +212,24 @@ func (f *fakeSessions) DeleteUser(userID, exceptToken string) int {
 	n := 0
 	for tok, s := range f.m {
 		if s.UserID == userID && tok != exceptToken {
+			clear(s.DEK)
 			delete(f.m, tok)
 			n++
 		}
 	}
 	return n
+}
+
+func (f *fakeSessions) SetReauth(token string, at time.Time, recovery bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.m[token]; ok {
+		s.ReauthAt = at
+		if recovery {
+			s.RecoveryAt = at
+		}
+		f.m[token] = s
+	}
 }
 
 // fakeTickets is an in-memory TicketStore.
@@ -249,6 +263,27 @@ func (f *fakeTickets) Take(ticket string) (domain.Ticket, error) {
 	}
 	delete(f.m, ticket)
 	return t, nil
+}
+
+func (f *fakeTickets) DeleteUser(userID string) int {
+	return f.deleteWhere(func(t domain.Ticket) bool { return t.UserID == userID })
+}
+
+func (f *fakeTickets) DeleteDocument(userID, documentID string) int {
+	return f.deleteWhere(func(t domain.Ticket) bool { return t.UserID == userID && t.DocumentID == documentID })
+}
+
+func (f *fakeTickets) deleteWhere(match func(domain.Ticket) bool) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for k, t := range f.m {
+		if match(t) {
+			delete(f.m, k)
+			n++
+		}
+	}
+	return n
 }
 
 // fakeDocs is an in-memory DocumentRepository.

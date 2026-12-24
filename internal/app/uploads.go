@@ -262,6 +262,21 @@ func (s *UploadService) Abort(ctx context.Context, sess domain.Session, id strin
 	return nil
 }
 
+// AbortUser aborts every upload of userID without waiting for the pipelines to finish.
+func (s *UploadService) AbortUser(userID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, u := range s.uploads {
+		if u.userID == userID {
+			s.removeLocked(u)
+			u.stop()
+			n++
+		}
+	}
+	return n
+}
+
 // Sweep aborts upload sessions idle for longer than Limits.UploadTTL; call it periodically.
 func (s *UploadService) Sweep() {
 	at := clockNow(s.Clock)

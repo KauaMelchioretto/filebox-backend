@@ -47,6 +47,7 @@ func ParseRegistrationMode(s string) (RegistrationMode, error) {
 type InviteInfo struct {
 	Invite         domain.Invite
 	UsedByNickname string // "" while unused
+	Suspended      bool   // cannot be used while the admin who created it is not active
 }
 
 // CreatedInvite is a new invite with its code, which is never retrievable again.
@@ -69,18 +70,34 @@ type AuthConfig struct {
 	MaxFailures   int              // failed logins per nickname before lock-out; <= 0 disables lock-out
 	LockoutBase   time.Duration    // first lock-out; doubles per further failure, capped at LockoutMax
 	LockoutMax    time.Duration    // 0 = no cap
+
+	// The second factor policy. The one for new accounts is a cutoff kept in the database
+	// (MFARepository.SignupCutoff).
+	MFAEnrollment   bool // new factors may be configured
+	MFAReminders    bool // accounts that may choose are reminded
+	MFARequireAdmin bool // administrators must have a factor
 }
 
 // Registration is a new user with its recovery key, which is shown once and never stored.
 type Registration struct {
 	domain.User
 	RecoveryKey string
+	// EnrollmentRequired means the account must configure its second factor first. Challenge
+	// allows that; it is zero when none could be created, and a login gives another.
+	EnrollmentRequired bool
+	Challenge          LoginResult
 }
 
-// LoginResult is what a successful login returns.
+// LoginResult answers a valid password: a session with LoginAuthenticated, otherwise a
+// challenge that is only good for the step named by Status.
 type LoginResult struct {
+	Status LoginStatus
+
 	Token     string
 	ExpiresAt time.Time
+
+	ChallengeToken string
+	ExpiresIn      time.Duration // of the challenge
 }
 
 // UploadInput describes an incoming document stream.

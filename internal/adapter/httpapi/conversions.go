@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/app"
 	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
@@ -34,7 +36,8 @@ func (s *server) createConversion(w http.ResponseWriter, r *http.Request, sess d
 		return
 	}
 	var in struct {
-		Target string `json:"target_format"`
+		Target string          `json:"target_format"`
+		Sheet  json.RawMessage `json:"sheet"`
 	}
 	if err := decodeJSON(w, r, &in, false); err != nil {
 		s.fail(w, err)
@@ -44,9 +47,14 @@ func (s *server) createConversion(w http.ResponseWriter, r *http.Request, sess d
 		s.fail(w, domain.ErrInvalidInput)
 		return
 	}
-	job, err := s.Conversions.Create(r.Context(), sess, bearer(r), id, in.Target)
+	var sheet *int
+	if in.Sheet != nil && (json.Unmarshal(in.Sheet, &sheet) != nil || sheet == nil || *sheet < 0) {
+		s.fail(w, domain.ErrInvalidInput)
+		return
+	}
+	job, err := s.Conversions.Create(r.Context(), sess, bearer(r), id, in.Target, sheet)
 	if err != nil {
-		s.fail(w, err)
+		s.conversionFailure(w, err)
 		return
 	}
 	w.Header().Set("Location", "/v1/conversions/"+job.ID)
@@ -68,6 +76,12 @@ func (s *server) getConversion(w http.ResponseWriter, r *http.Request, sess doma
 
 func conversionJSON(j domain.Conversion) map[string]any {
 	out := map[string]any{"id": j.ID, "source_document_id": j.SourceID, "target_format": j.Target, "status": j.Status, "created_at": j.CreatedAt}
+	if j.Sheet != nil {
+		out["sheet"] = *j.Sheet
+	}
+	if len(j.Warnings) > 0 {
+		out["warnings"] = j.Warnings
+	}
 	if !j.StartedAt.IsZero() {
 		out["started_at"] = j.StartedAt
 	}
@@ -100,10 +114,38 @@ func (s *server) convertDirect(w http.ResponseWriter, r *http.Request, sess doma
 		return
 	}
 	q := r.URL.Query()
-	res, err := s.Conversions.ConvertDirect(r.Context(), q.Get("name"), q.Get("target"), r.ContentLength, r.Body)
+	var sheet *int
+	if q.Has("sheet") {
+		index, err := strconv.Atoi(q.Get("sheet"))
+		if err != nil || index < 0 || len(q["sheet"]) != 1 {
+			s.fail(w, domain.ErrInvalidInput)
+			return
+		}
+		sheet = &index
+	}
+	res, err := s.Conversions.ConvertDirect(r.Context(), q.Get("name"), q.Get("target"), r.ContentLength, r.Body, sheet)
 	if r.Context().Err() != nil {
 		return
 	}
+	if err != nil {
+		s.conversionFailure(w, err)
+		return
+	}
+	defer clear(res.Data)
+	h := w.Header()
+	if len(res.Warnings) > 0 {
+		h.Set("X-Conversion-Warnings", strings.Join(res.Warnings, ","))
+	}
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Disposition", contentDisposition(res.Name))
+	h.Set("Content-Length", strconv.Itoa(len(res.Data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Data)
+}
+
+func (s *server) conversionFailure(w http.ResponseWriter, err error) {
 	var failed *app.ConversionFailedError
 	if errors.As(err, &failed) {
 		status := http.StatusUnprocessableEntity
@@ -116,22 +158,10 @@ func (s *server) convertDirect(w http.ResponseWriter, r *http.Request, sess doma
 			status = http.StatusServiceUnavailable
 		case "conversion_failed":
 			status = http.StatusInternalServerError
-			s.log.Warn("direct conversion failed", "err", failed.Err)
+			s.log.Warn("conversion failed")
 		}
 		writeProblem(w, status, failed.Code, http.StatusText(status), "conversion failed")
 		return
 	}
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	defer clear(res.Data)
-	h := w.Header()
-	h.Set("Content-Type", "application/octet-stream")
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Disposition", contentDisposition(res.Name))
-	h.Set("Content-Length", strconv.Itoa(len(res.Data)))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(res.Data)
+	s.fail(w, err)
 }

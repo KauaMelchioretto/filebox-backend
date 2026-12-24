@@ -137,7 +137,7 @@ func TestOffice(t *testing.T) {
 		}))
 		e := Engine{OfficeURL: srv.URL}
 		var out bytes.Buffer
-		err := e.Convert(t.Context(), "docx", docx.Bytes(), &out)
+		_, err := e.Convert(t.Context(), "docx", docx.Bytes(), nil, &out)
 		srv.Close()
 		if strings.Contains(pdf, "%%EOF") {
 			if err != nil || out.String() != pdf {

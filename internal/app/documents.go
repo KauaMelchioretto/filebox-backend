@@ -505,6 +505,16 @@ func (s *DocumentService) OpenTicket(ctx context.Context, ticket string, acceptZ
 	if !clockNow(s.Clock).Before(t.ExpiresAt) {
 		return Content{}, fmt.Errorf("%w: ticket expired", domain.ErrNotFound)
 	}
+	// A request already running when the account was blocked can still have created a ticket.
+	if s.Users != nil {
+		u, err := s.Users.GetByID(ctx, t.UserID)
+		if err != nil {
+			return Content{}, fmt.Errorf("look up ticket owner: %w", err)
+		}
+		if u.Status.OrActive() != domain.UserActive {
+			return Content{}, fmt.Errorf("%w: ticket owner is not active", domain.ErrNotFound)
+		}
+	}
 	return s.open(ctx, t.UserID, t.DEK, t.DocumentID, acceptZstd)
 }
 

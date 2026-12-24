@@ -89,6 +89,10 @@ type User struct {
 	CreatedAt          time.Time
 	Role               Role
 	MaxDocuments       *int // nil = the configured default
+	Status             UserStatus
+	// MFARequiredAtSignup is fixed when the account is created and never changes.
+	MFARequiredAtSignup bool
+	MFARemindAfter      time.Time // zero = the reminder is due
 }
 
 // Credentials are the columns of a user that change together when a password or recovery
@@ -300,6 +304,10 @@ type Session struct {
 	DEK       []byte
 	CreatedAt time.Time
 	ExpiresAt time.Time // absolute expiry
+	// ReauthAt is when the password (and the factor, if any) were last verified.
+	ReauthAt time.Time
+	// RecoveryAt is when a recovery code last stood in for the authenticator; zero if never.
+	RecoveryAt time.Time
 }
 
 // Ticket is a single-use download authorisation.

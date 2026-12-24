@@ -46,8 +46,13 @@ func TestMigrationsIdempotentOnReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	var v int
-	if err := db.sql.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 4 {
-		t.Fatalf("user_version = %d, err %v; want 4", v, err)
+	migs, err := loadMigrations(migrationsFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := migs[len(migs)-1].version
+	if err := db.sql.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != want {
+		t.Fatalf("user_version = %d, err %v; want %d", v, err, want)
 	}
 	var fk int
 	if err := db.sql.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {

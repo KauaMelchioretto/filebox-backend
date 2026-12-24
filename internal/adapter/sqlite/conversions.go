@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
@@ -15,21 +16,25 @@ func NewConversionRepo(db *DB) *ConversionRepo { return &ConversionRepo{db} }
 
 func (r *ConversionRepo) Enqueue(ctx context.Context, j domain.Conversion) error {
 	_, err := r.db.sql.ExecContext(ctx, `INSERT INTO conversions
- (id, owner_id, source_id, target, status, created_at) VALUES (?,?,?,?,'queued',?)`,
-		j.ID, j.OwnerID, j.SourceID, j.Target, toNanos(j.CreatedAt))
+ (id, owner_id, source_id, target, status, created_at,sheet) VALUES (?,?,?,?,'queued',?,?)`,
+		j.ID, j.OwnerID, j.SourceID, j.Target, toNanos(j.CreatedAt), j.Sheet)
 	return err
 }
 
 func (r *ConversionRepo) Get(ctx context.Context, owner, id string) (domain.Conversion, error) {
 	var j domain.Conversion
+	var warnings string
 	var created, started, finished int64
-	err := r.db.sql.QueryRowContext(ctx, `SELECT id,owner_id,source_id,target,status,error_code,created_at,started_at,finished_at
- FROM conversions WHERE owner_id=? AND id=?`, owner, id).Scan(&j.ID, &j.OwnerID, &j.SourceID, &j.Target, &j.Status, &j.ErrorCode, &created, &started, &finished)
+	err := r.db.sql.QueryRowContext(ctx, `SELECT id,owner_id,source_id,target,status,error_code,created_at,started_at,finished_at,sheet,warnings
+ FROM conversions WHERE owner_id=? AND id=?`, owner, id).Scan(&j.ID, &j.OwnerID, &j.SourceID, &j.Target, &j.Status, &j.ErrorCode, &created, &started, &finished, &j.Sheet, &warnings)
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, domain.ErrNotFound
 	}
 	if err != nil {
 		return j, err
+	}
+	if warnings != "" {
+		j.Warnings = strings.Split(warnings, ",")
 	}
 	j.CreatedAt = fromNanos(created)
 	if started != 0 {
@@ -77,15 +82,15 @@ func (r *ConversionRepo) Fail(ctx context.Context, j domain.Conversion, code str
 
 // Complete publishes the output and transitions the job atomically, including
 // for shared blobs. Recheck ownership and quotas after concurrent uploads.
-func (r *ConversionRepo) Complete(ctx context.Context, d domain.Document, defaultLimit int, quota int64, now time.Time) error {
+func (r *ConversionRepo) Complete(ctx context.Context, d domain.Document, defaultLimit int, quota int64, now time.Time, warnings []string) error {
 	tx, err := r.db.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE conversions SET status='succeeded',finished_at=?
+	res, err := tx.ExecContext(ctx, `UPDATE conversions SET status='succeeded',finished_at=?,warnings=?
  WHERE owner_id=? AND id=? AND status='running' AND EXISTS
- (SELECT 1 FROM documents WHERE owner_id=conversions.owner_id AND id=conversions.source_id)`, toNanos(now), d.OwnerID, d.ID)
+ (SELECT 1 FROM documents WHERE owner_id=conversions.owner_id AND id=conversions.source_id)`, toNanos(now), strings.Join(warnings, ","), d.OwnerID, d.ID)
 	if err != nil {
 		return err
 	}

@@ -72,7 +72,7 @@ func (s *server) listInvites(w http.ResponseWriter, r *http.Request, sess domain
 		items = append(items, map[string]any{
 			"id": i.Invite.ID, "created_at": i.Invite.CreatedAt, "expires_at": i.Invite.ExpiresAt,
 			"used_at": optTime(i.Invite.UsedAt), "used_by_nickname": optString(i.UsedByNickname),
-			"revoked_at": optTime(i.Invite.RevokedAt),
+			"revoked_at": optTime(i.Invite.RevokedAt), "suspended": i.Suspended,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -86,11 +86,12 @@ func (s *server) revokeInvite(w http.ResponseWriter, r *http.Request, sess domai
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func userItem(u app.UserSummary) map[string]any {
+func userItem(u app.AdminUser) map[string]any {
 	return map[string]any{
 		"id": u.User.ID, "nickname": u.User.Nickname, "role": u.User.Role.OrUser(),
 		"created_at": u.User.CreatedAt, "documents": u.Documents, "stored_bytes": u.StoredBytes,
-		"max_documents": u.User.MaxDocuments,
+		"max_documents": u.User.MaxDocuments, "status": u.User.Status.OrActive(),
+		"mfa_enabled": u.MFAEnabled, "managed_by_environment": u.ManagedByEnv, "pending_files": u.PendingFiles,
 	}
 }
 

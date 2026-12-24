@@ -9,8 +9,9 @@ própria do usuário, que é protegida pela senha dele.
 
 * Contrato da API (API-first): [`api/openapi.yaml`](api/openapi.yaml)
 * Arquitetura e formato de armazenamento: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+* Chave de 2FA, backup, liberação e reversão: [`docs/OPERACAO.md`](docs/OPERACAO.md)
 
-## Status — v0.4
+## Status — v0.5
 
 | Item | Estado |
 |---|---|
@@ -29,6 +30,9 @@ própria do usuário, que é protegida pela senha dele.
 | CI/CD (GitHub Actions: testes, release, imagem GHCR, deploy no tvbox) | ✅ |
 | Frontend React: [`filebox-frontend`](https://github.com/KauaMelchioretto/filebox-frontend) | ✅ |
 | [Conversão assíncrona](#conversão-de-arquivos) na API | ✅ (DOCX requer Gotenberg local) |
+| [2FA com TOTP](#verificação-em-duas-etapas-2fa) e códigos de reserva — v0.5 | ✅ (desligado por padrão) |
+| [Gestão de contas](#gestão-de-contas) pelo administrador: inativar, excluir documento e excluir conta — v0.5 | ✅ |
+| Conversão de uma aba de [XLSX para CSV](#xlsx-para-csv) — v0.5 | ✅ |
 
 ## Primeiro acesso: conta de administrador
 
@@ -54,6 +58,33 @@ comum:
 
 O admin criado no warmup **não recebe chave de recuperação** (ninguém a veria): gere uma em
 **Conta › Chave de recuperação** logo após o primeiro login.
+
+## Verificação em duas etapas (2FA)
+
+Com 2FA ativo, o login pede a senha e um código de seis dígitos de um autenticador (TOTP). A ativação
+entrega dez **códigos de reserva** de uso único, para quando o aparelho não estiver à mão. Eles não são a
+**chave de recuperação do Filebox**, que troca a senha e não remove o 2FA. Quem perde o aparelho e todas as
+reservas não recupera o acesso nesta versão.
+
+Tudo vem desligado. Para liberar, gere a chave do servidor e avance por fases, como descreve
+[`docs/OPERACAO.md`](docs/OPERACAO.md). Contas comuns criadas antes da fase 4 podem adiar a ativação sem prazo.
+
+> **Não volte a uma versão anterior à v0.5 depois que alguém ativar o 2FA.** A versão antiga abre o banco sem
+> aviso e aceita só a senha. Veja [Reversão](docs/OPERACAO.md#reversão).
+
+## Gestão de contas
+
+Em **Administração › Usuários › Gerenciar**, ou pelas rotas `/v1/admin/users/{id}`:
+
+* **Inativar** bloqueia o acesso na hora e preserva documentos, cota, chaves e 2FA. **Ativar** exige novo login.
+* **Excluir documento** remove um documento do usuário. Outro com o mesmo conteúdo continua legível.
+* **Excluir conta** pede o apelido digitado e é definitivo. O acesso termina na hora e os arquivos saem em
+  segundo plano. [Backups antigos](docs/OPERACAO.md#excluir-uma-conta) não são alterados.
+
+As três ações de bloqueio e exclusão exigem senha (e código, com 2FA) confirmada nos últimos cinco minutos. O
+administrador não vê nome, tipo nem conteúdo dos documentos: identifica cada um pela referência, a mesma que o
+dono vê. Não é possível agir assim sobre a própria conta, o último administrador ativo ou o administrador do
+`.env`. As ações ficam em uma trilha de auditoria sem dados privados.
 
 ## Como funciona
 
@@ -94,7 +125,11 @@ de enviar; backups de banco ocupam ~2–7% do tamanho original.
 |---|---|---|
 | GET | `/healthz`, `/readyz` | Saúde e prontidão |
 | POST | `/v1/auth/register` | Cria usuário `{nickname, password}` |
-| POST | `/v1/auth/login` | Retorna `access_token` (Bearer) |
+| POST | `/v1/auth/login` | Retorna `access_token` (Bearer) ou um desafio de 2FA, conforme `status` |
+| POST | `/v1/auth/mfa/verify` | Conclui o login com código TOTP ou de reserva |
+| POST | `/v1/auth/mfa/enroll/start`, `/confirm` | Configura ou troca o autenticador |
+| POST | `/v1/auth/reauthenticate` | Confirma a identidade por cinco minutos |
+| POST | `/v1/me/mfa/recovery-codes/regenerate`, `/v1/me/mfa/disable`, `/v1/me/mfa/reminder/snooze` | Novas reservas, desativar, adiar o lembrete |
 | POST | `/v1/auth/recover` | Nova senha com a chave de recuperação; devolve uma nova chave e revoga as sessões |
 | POST | `/v1/me/password` | Troca a senha (recifra só a chave do usuário); revoga as outras sessões |
 | POST | `/v1/me/recovery-key` | Gera nova chave de recuperação (confirma a senha) |
@@ -112,6 +147,14 @@ de enviar; backups de banco ocupam ~2–7% do tamanho original.
 | GET / DELETE | `/v1/uploads/{id}` | Progresso / cancela |
 | PUT | `/v1/uploads/{id}/chunks/{index}` | Envia uma parte |
 | POST | `/v1/uploads/{id}/complete` | Finaliza e cria o documento |
+| GET | `/v1/documents/{id}/sheets` | Abas visíveis de um XLSX armazenado |
+| POST | `/v1/convert`, `/v1/convert/sheets` | Conversão avulsa e abas de um XLSX enviado |
+| GET / POST | `/v1/admin/invites` | Lista / cria convites (`DELETE /{id}` revoga) |
+| GET | `/v1/admin/users` | Lista as contas |
+| GET / PATCH | `/v1/admin/users/{id}` | Consulta / altera a cota |
+| POST | `/v1/admin/users/{id}/deactivate`, `/activate`, `/deletion` | Inativa, ativa, exclui a conta |
+| GET | `/v1/admin/users/{id}/documents` | Documentos da conta, sem dados privados |
+| DELETE | `/v1/admin/users/{id}/documents/{document_id}` | Exclui um documento |
 
 Erros seguem a RFC 9457 (`application/problem+json`) com um campo `code` estável.
 
@@ -132,6 +175,8 @@ go test ./...                                     # testes
 | `FILEBOX_MAX_UPLOAD_BYTES` | 5 GiB (em bytes) |
 | `FILEBOX_MIN_FREE_BYTES` | 512 MiB (em bytes) |
 | `FILEBOX_ARGON2_MEMORY_KIB` | 65536 |
+| `FILEBOX_MFA_KEYS_FILE` ou `FILEBOX_MFA_KEYS` | vazio (sem 2FA) |
+| `FILEBOX_MFA_ENROLLMENT`, `_REMINDERS`, `_REQUIRE_ADMIN`, `_REQUIRE_NEW_ACCOUNTS` | `off` ([efeitos](docs/OPERACAO.md#variáveis)) |
 
 ### Benchmark HTTP local
 
@@ -167,7 +212,8 @@ sudo docker build -t filebox-backend:local .
 sudo docker compose up -d
 ```
 
-* O container escuta só em `127.0.0.1:8081`; os dados ficam em `~/filebox/data` (dono uid `65532`).
+* O container escuta só em `127.0.0.1:8081`; os dados ficam em `~/filebox/data` e a chave de 2FA em
+  `~/filebox/secrets` (dono uid `65532`).
 * Para publicar com HTTPS na internet pelo container do Tailscale:
   `sudo docker exec vpn-tailscale tailscale funnel --bg 8081`
   (para desligar: `tailscale funnel --https=443 off`).
@@ -177,9 +223,12 @@ sudo docker compose up -d
 
 | Workflow | Quando | O que faz |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push na `main`, PR | gofmt, `go vet`, `go test -race` com cobertura, govulncheck, build arm64, lint do OpenAPI |
+| [`ci.yml`](.github/workflows/ci.yml) | push na `main`, PR | gofmt, `go vet`, `go test -race` com cobertura, govulncheck, build e testes em arm64, lint do OpenAPI |
 | [`release.yml`](.github/workflows/release.yml) | tag `vX.Y.Z` | binários linux arm64/amd64 + `SHA256SUMS` no GitHub Release; imagem `ghcr.io/kauamelchioretto/filebox-backend` (arm64/amd64) |
 | [`deploy-tvbox.yml`](.github/workflows/deploy-tvbox.yml) | push na `main` (PR mergeado, exceto só docs) ou manual | entra na tailnet, copia o binário para o tvbox, reconstrói a imagem e espera o `/readyz` |
+
+> O deploy migra o banco no primeiro início e não faz backup. Antes de um merge com migração, ou de reverter
+> um commit, siga [`docs/OPERACAO.md`](docs/OPERACAO.md#liberação-por-fases).
 
 Para publicar binários e imagem: `git tag v0.3.0 && git push origin v0.3.0`. O deploy no tvbox
 acontece sozinho a cada merge na `main`; merges seguidos são implantados um de cada vez, em ordem.
@@ -232,6 +281,7 @@ o tamanho e os conversores habilitados para listar os destinos. O worker valida 
 
 | Origem | Destino | Entrada máxima | Comportamento |
 |---|---|---|---|
+| XLSX | CSV | 4 MiB | Uma aba visível. Até 100 mil linhas, 200 mil células e 32 MiB descompactados. [Regras](#xlsx-para-csv). |
 | CSV | XLSX | 2 MiB | Vírgula ou ponto e vírgula. Até 200 mil células de texto, inclusive fórmulas e zeros à esquerda. |
 | DOCX | PDF | 4 MiB | Requer o serviço local abaixo. Até 1.024 entradas ZIP e 24 MiB descompactados. |
 | JPEG ou JPG | PNG | 6 MiB | Até 4 milhões de pixels e 8.192 por lado. |
@@ -268,6 +318,34 @@ O POST retorna `202`. Destino incompatível retorna `422`, entrada grande demais
 cheia `429`. Consulte os códigos de falha no [OpenAPI](api/openapi.yaml). A autorização do
 pedido vale por dois minutos e exige a sessão original ativa. Logout, expiração ou reinício
 podem encerrar o pedido com `authorization_expired`. Nesse caso, faça login e envie outro pedido.
+
+### XLSX para CSV
+
+Cada CSV leva **uma aba visível**. Com mais de uma, liste em `GET /v1/documents/{id}/sheets` e envie o
+`index` escolhido em `sheet`; sem ele a resposta é `422 sheet_required`. O nome da aba entra no nome do
+arquivo quando há escolha. Abas ocultas nunca são exportadas. Linhas e colunas ocultas são, com aviso.
+
+| Conteúdo | No CSV |
+|---|---|
+| Arquivo | UTF-8 sem BOM, vírgula, registros terminados em CRLF, vazios mantidos na posição |
+| Texto | Como armazenado, inclusive zeros à esquerda e quebras de linha |
+| Número | Decimal com ponto, sem moeda, porcentagem ou milhar: `12,5%` vira `0.125`. Frações são arredondadas a 15 dígitos significativos, como o Excel mostra |
+| Data e hora | `2026-12-24`, `08:30:00` ou `2026-12-24T08:30:00`; duração em `HH:MM:SS`. Frações de segundo só quando o formato da célula as mostra. Número que não cabe numa data sai como número |
+| Booleano e erro | `TRUE` ou `FALSE`; erros como texto (`#DIV/0!`) |
+| Fórmula | O último valor salvo, que pode estar desatualizado. Nada é recalculado nem executado |
+
+Fórmula sem valor salvo falha com `formula_without_cache`: abra a planilha, recalcule, salve e envie de novo.
+Arquivo com senha falha com `password_protected`.
+
+**Proteção contra fórmulas no CSV.** Planilhas podem executar textos que começam com `=`, `+`, `-` ou `@`.
+Esses textos, os de largura total equivalentes e os iniciados por tabulação ou quebra de linha recebem um
+apóstrofo na frente (`=1+1` vira `'=1+1`) e o aviso `formula_text_escaped`. O mesmo vale depois de `;`,
+tabulação ou quebra de linha dentro do texto (`a;=1+1` vira `a;'=1+1`), porque o Excel em português separa
+o CSV por `;`. Isso inclui itens de lista
+(`- item` numa nova linha vira `'- item`). Células numéricas e textos que são só um número, como `-7`, não mudam. Quem lê o CSV por programa deve considerar esse apóstrofo.
+
+A conversão pode devolver avisos em `warnings` (ou no cabeçalho `X-Conversion-Warnings`, na avulsa):
+`formatting_lost`, `formula_cached_values`, `formula_text_escaped` e `hidden_rows_or_columns_included`.
 
 ### Conversão avulsa
 
@@ -326,6 +404,7 @@ páginas compartilhadas duas vezes. O serviço de DOCX exige medição separada.
 
 * Reiniciar o container desloga todos (as chaves abertas só existem na memória) — intencional.
 * Senha **e** chave de recuperação perdidas = documentos irrecuperáveis (por design).
+* Autenticador **e** todos os códigos de reserva perdidos = conta sem acesso.
 * Cobertura de testes do upload retomável na camada `app` ainda baixa (coberto pelo teste HTTP);
   acompanhar em [#13](https://github.com/KauaMelchioretto/filebox-backend/issues/13).
 

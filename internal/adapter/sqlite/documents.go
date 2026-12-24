@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
+	msqlite "modernc.org/sqlite"
 )
 
 // DocumentRepo implements app.DocumentRepository. Every query is scoped by owner_id.
@@ -46,23 +48,23 @@ func insertDocument(ctx context.Context, db interface {
 }, d domain.Document) error {
 	blobID := d.StorageID()
 	args := []any{d.ID, d.OwnerID, blobID, nullBytes(d.DedupKey), d.SealedMeta, d.Size, d.CompressedSize, d.StoredSize, toNanos(d.CreatedAt)}
-	if blobID == d.ID {
-		if _, err := db.ExecContext(ctx,
-			`INSERT INTO documents (`+docColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...); err != nil {
-			return fmt.Errorf("create document: %w", err)
-		}
-		return nil
+	query := `INSERT INTO documents (` + docColumns + `) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?`
+	if blobID != d.ID {
+		query += ` WHERE EXISTS (SELECT 1 FROM documents WHERE owner_id = ? AND blob_id = ?)`
+		args = append(args, d.OwnerID, blobID)
 	}
-	res, err := db.ExecContext(ctx,
-		`INSERT INTO documents (`+docColumns+`) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
-		 WHERE EXISTS (SELECT 1 FROM documents WHERE owner_id = ? AND blob_id = ?)`,
-		append(args, d.OwnerID, blobID)...)
+	res, err := db.ExecContext(ctx, query, args...)
 	if err != nil {
-		return fmt.Errorf("create deduplicated document: %w", err)
+		const sqliteConstraintTrigger = 1811
+		var se *msqlite.Error
+		if errors.As(err, &se) && se.Code() == sqliteConstraintTrigger && strings.Contains(se.Error(), "account_inactive") {
+			return fmt.Errorf("create document: %w", domain.ErrAccountInactive)
+		}
+		return fmt.Errorf("create document: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("create deduplicated document: %w", err)
+		return fmt.Errorf("create document: %w", err)
 	}
 	if n == 0 {
 		return fmt.Errorf("create deduplicated document: blob %s: %w", blobID, domain.ErrNotFound)
@@ -126,14 +128,21 @@ func (r *DocumentRepo) List(ctx context.Context, ownerID string) ([]domain.Docum
 // is still referenced. It returns the blob id when it is not (the caller deletes the blob),
 // "" otherwise, or domain.ErrNotFound.
 func (r *DocumentRepo) Delete(ctx context.Context, ownerID, id string) (string, error) {
-	tx, err := r.db.sql.BeginTx(ctx, nil)
+	var orphan string
+	err := r.db.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		orphan, err = deleteDocument(ctx, tx, ownerID, id)
+		return err
+	})
 	if err != nil {
-		return "", fmt.Errorf("delete document: begin: %w", err)
+		return "", err
 	}
-	defer func() { _ = tx.Rollback() }()
+	return orphan, nil
+}
 
+func deleteDocument(ctx context.Context, tx *sql.Tx, ownerID, id string) (string, error) {
 	var blobID string
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`DELETE FROM documents WHERE owner_id = ? AND id = ? RETURNING blob_id`, ownerID, id).Scan(&blobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("delete document: %w", domain.ErrNotFound)
@@ -149,11 +158,12 @@ func (r *DocumentRepo) Delete(ctx context.Context, ownerID, id string) (string, 
 		`SELECT EXISTS (SELECT 1 FROM documents WHERE blob_id = ?)`, blobID).Scan(&shared); err != nil {
 		return "", fmt.Errorf("delete document: count blob references: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return "", fmt.Errorf("delete document: commit: %w", err)
-	}
 	if shared {
 		return "", nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_blobs(blob_id, owner_id) VALUES (?, ?)
+		ON CONFLICT(blob_id) DO NOTHING`, blobID, ownerID); err != nil {
+		return "", fmt.Errorf("queue orphan blob: %w", err)
 	}
 	return blobID, nil
 }

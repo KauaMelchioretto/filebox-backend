@@ -26,7 +26,9 @@ import (
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/memstore"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/ratelimit"
 	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/sqlite"
+	"github.com/KauaMelchioretto/filebox-backend/internal/adapter/totp"
 	"github.com/KauaMelchioretto/filebox-backend/internal/app"
+	"github.com/KauaMelchioretto/filebox-backend/internal/domain"
 )
 
 func main() {
@@ -167,6 +169,10 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	mfaCfg, err := mfaConfigFromEnv()
+	if err != nil {
+		return err
+	}
 	adminNick, adminPassword := os.Getenv("FILEBOX_ADMIN_NICKNAME"), os.Getenv("FILEBOX_ADMIN_PASSWORD")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -188,10 +194,13 @@ func run(log *slog.Logger) error {
 	clock := app.SystemClock{}
 	sessions := memstore.NewSessionStore(clock, 2*time.Hour)
 	tickets := memstore.NewTicketStore(clock)
+	challenges := memstore.NewChallengeStore(clock, memstore.ChallengeConfig{})
+	enrollments := memstore.NewEnrollmentStore(clock, memstore.EnrollmentConfig{})
 	params := crypto.Argon2Params{MemoryKiB: argonMem, Time: 3, Threads: 2}
 	limiter := crypto.WithLimiter(crypto.NewLimiter(2))
 	users := sqlite.NewUserRepo(db)
 	docsRepo := sqlite.NewDocumentRepo(db)
+	factors := sqlite.NewMFARepo(db)
 
 	limits := app.Limits{
 		MaxUploadBytes:      maxUpload,
@@ -202,20 +211,6 @@ func run(log *slog.Logger) error {
 		MaxUploadsGlobal:    4,
 		TicketTTL:           60 * time.Second,
 		DefaultMaxDocuments: int(min(defaultMaxDocs, 1<<31-1)),
-	}
-	auth := &app.AuthService{
-		Users:    users,
-		Hasher:   crypto.NewPasswordHasher(params, limiter),
-		Keys:     crypto.NewKeyManager(params, limiter),
-		Sessions: sessions,
-		Clock:    clock,
-		Config: app.AuthConfig{
-			Registration:  registration,
-			SessionMaxAge: 24 * time.Hour,
-			MaxFailures:   5,
-			LockoutBase:   time.Minute,
-			LockoutMax:    15 * time.Minute,
-		},
 	}
 	docs := &app.DocumentService{
 		Docs:       docsRepo,
@@ -228,6 +223,34 @@ func run(log *slog.Logger) error {
 		Users:      users,
 	}
 	uploads := &app.UploadService{Documents: docs, Clock: clock, Limits: limits}
+	// Everything that changes the state of an account must share these two.
+	locks := &app.AccountLocks{}
+	revoker := &app.Revoker{Sessions: sessions, Challenges: challenges, Enrollments: enrollments, Tickets: tickets, Uploads: uploads}
+	auth := &app.AuthService{
+		Users:    users,
+		Hasher:   crypto.NewPasswordHasher(params, limiter),
+		Keys:     crypto.NewKeyManager(params, limiter),
+		Sessions: sessions,
+		Clock:    clock,
+		Config: app.AuthConfig{
+			Registration:  registration,
+			SessionMaxAge: 24 * time.Hour,
+			MaxFailures:   5,
+			LockoutBase:   time.Minute,
+			LockoutMax:    15 * time.Minute,
+
+			MFAEnrollment:   mfaCfg.enrollment,
+			MFAReminders:    mfaCfg.reminders,
+			MFARequireAdmin: mfaCfg.requireAdmin,
+		},
+		MFA:         factors,
+		Sealer:      crypto.NewMFASealer(mfaCfg.keys),
+		TOTP:        totp.New(),
+		Challenges:  challenges,
+		Enrollments: enrollments,
+		Locks:       locks,
+		Revoker:     revoker,
+	}
 	office := strings.TrimSuffix(os.Getenv("FILEBOX_GOTENBERG_URL"), "/")
 	switch office {
 	case "", "http://gotenberg:3000", "http://127.0.0.1:3000", "http://localhost:3000":
@@ -238,14 +261,43 @@ func run(log *slog.Logger) error {
 	if err := conversions.Recover(ctx); err != nil {
 		return fmt.Errorf("recover conversions: %w", err)
 	}
-	admin := &app.AdminService{Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock}
+	accounts := sqlite.NewAccountRepo(db)
+	cleaner := app.NewCleaner(accounts, blobs, clock, log)
+	cleaner.InUse, conversions.OnDone = conversions.Writing, cleaner.Wake
+	admin := &app.AdminService{
+		Users: users, Invites: sqlite.NewInviteRepo(db), Docs: docsRepo, Clock: clock,
+		Authorizer: auth, MFA: factors,
+		Accounts: accounts, Locks: locks, Revoker: revoker, Tickets: tickets, Cleaner: cleaner,
+		EnvAdmin: adminNick,
+	}
+
+	// Before EnsureAdmin, so that an administrator created by this start is a new account too.
+	if started, err := applyMFAPolicy(ctx, mfaCfg, factors, users, clock.Now()); err != nil {
+		return err
+	} else if started {
+		log.Info("second factor is now required for new accounts")
+	}
+	// A key problem affects only the accounts with a factor, which stay closed until it is
+	// fixed; the others keep working.
+	resealed, err := auth.ResealFactors(ctx)
+	if err != nil {
+		log.Warn("second factors cannot be used with the configured keys", "err", err)
+	}
+	if resealed > 0 {
+		log.Info("second factors sealed with the current key", "count", resealed)
+	}
 
 	switch {
 	case adminNick != "" && adminPassword != "":
-		if err := auth.EnsureAdmin(ctx, adminNick, adminPassword); err != nil {
+		err := auth.EnsureAdmin(ctx, adminNick, adminPassword)
+		switch {
+		case errors.Is(err, domain.ErrAccountInactive), errors.Is(err, domain.ErrAccountDeleting):
+			log.Warn("the configured admin account is not active and was left as it is", "nickname", adminNick, "err", err)
+		case err != nil:
 			return fmt.Errorf("ensure admin %q: %w", adminNick, err)
+		default:
+			log.Info("admin account ready", "nickname", adminNick)
 		}
-		log.Info("admin account ready", "nickname", adminNick)
 	case adminNick != "" || adminPassword != "":
 		log.Warn("set both FILEBOX_ADMIN_NICKNAME and FILEBOX_ADMIN_PASSWORD to bootstrap an admin")
 	}
@@ -273,6 +325,8 @@ func run(log *slog.Logger) error {
 			case <-t.C:
 				sessions.Sweep()
 				tickets.Sweep()
+				challenges.Sweep()
+				enrollments.Sweep()
 				uploads.Sweep()
 				rateLimiter.Sweep()
 			}
@@ -290,9 +344,15 @@ func run(log *slog.Logger) error {
 			stop()
 		}
 	}()
+	cleanerDone := make(chan struct{})
+	go func() {
+		defer close(cleanerDone)
+		cleaner.Run(ctx)
+	}()
 	defer func() {
 		stop()
 		<-workerDone
+		<-cleanerDone
 	}()
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("listening", "addr", addr, "data_dir", dataDir)
