@@ -202,6 +202,7 @@ func (f *fakeSessions) Get(token string) (domain.Session, error) {
 func (f *fakeSessions) Delete(token string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	clear(f.m[token].DEK) // the store wipes its own copy
 	delete(f.m, token)
 }
 
@@ -211,6 +212,7 @@ func (f *fakeSessions) DeleteUser(userID, exceptToken string) int {
 	n := 0
 	for tok, s := range f.m {
 		if s.UserID == userID && tok != exceptToken {
+			clear(s.DEK)
 			delete(f.m, tok)
 			n++
 		}

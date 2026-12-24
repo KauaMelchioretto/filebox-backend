@@ -204,10 +204,18 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
+	out := map[string]any{
 		"id": u.ID, "nickname": u.Nickname, "role": u.Role.OrUser(), "created_at": u.CreatedAt,
-		"recovery_key": u.RecoveryKey,
-	})
+		"recovery_key": u.RecoveryKey, "status": "registered",
+	}
+	if u.EnrollmentRequired {
+		out["status"] = app.LoginEnrollmentRequired
+		if u.Challenge.ChallengeToken != "" {
+			out["challenge_token"] = u.Challenge.ChallengeToken
+			out["expires_in"] = seconds(u.Challenge.ExpiresIn)
+		}
+	}
+	writeJSON(w, http.StatusCreated, out)
 }
 
 type recoverRequest struct {
@@ -233,6 +241,7 @@ func (s *server) recoverAccount(w http.ResponseWriter, r *http.Request) {
 type passwordChange struct {
 	CurrentPassword string `json:"current_password"`
 	NewPassword     string `json:"new_password"`
+	Code            string `json:"code"`
 }
 
 func (s *server) changePassword(w http.ResponseWriter, r *http.Request, sess domain.Session) {
@@ -241,15 +250,11 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request, sess dom
 		s.fail(w, err)
 		return
 	}
-	if err := s.Auth.ChangePassword(r.Context(), sess, bearer(r), c.CurrentPassword, c.NewPassword); err != nil {
+	if err := s.Auth.ChangePassword(r.Context(), sess, bearer(r), c.CurrentPassword, c.NewPassword, c.Code); err != nil {
 		s.fail(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-type passwordConfirmation struct {
-	Password string `json:"password"`
 }
 
 func (s *server) createRecoveryKey(w http.ResponseWriter, r *http.Request, sess domain.Session) {
@@ -258,7 +263,7 @@ func (s *server) createRecoveryKey(w http.ResponseWriter, r *http.Request, sess 
 		s.fail(w, err)
 		return
 	}
-	key, err := s.Auth.RegenerateRecoveryKey(r.Context(), sess, c.Password)
+	key, err := s.Auth.RegenerateRecoveryKey(r.Context(), sess, bearer(r), c.Password, c.Code)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -277,7 +282,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"access_token": res.Token, "token_type": "Bearer", "expires_at": res.ExpiresAt})
+	writeJSON(w, http.StatusOK, loginJSON(res))
 }
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request, _ domain.Session) {
@@ -287,6 +292,11 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request, _ domain.Session
 
 func (s *server) me(w http.ResponseWriter, r *http.Request, sess domain.Session) {
 	u, err := s.Auth.Users.GetByID(r.Context(), sess.UserID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	mfa, err := s.Auth.MFAState(r.Context(), u)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -307,7 +317,7 @@ func (s *server) me(w http.ResponseWriter, r *http.Request, sess domain.Session)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": u.ID, "nickname": u.Nickname, "created_at": u.CreatedAt,
-		"role": u.Role.OrUser(), "max_documents": maxDocs,
+		"role": u.Role.OrUser(), "max_documents": maxDocs, "mfa": mfaStateJSON(mfa),
 		"usage": map[string]int64{
 			"documents": us.Documents, "original_bytes": us.OriginalBytes,
 			"stored_bytes": us.StoredBytes, "quota_bytes": us.QuotaBytes,
