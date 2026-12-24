@@ -254,12 +254,13 @@ func run(log *slog.Logger) error {
 	}
 
 	rateLimiter := ratelimit.New(rl)
-	handler := rateLimiter.Middleware(httpapi.NewHandler(httpapi.Deps{
+	handler := httpapi.NewHandler(httpapi.Deps{
 		Auth: auth, Docs: docs, Uploads: uploads, Admin: admin, Conversions: conversions,
 		Ready:       docsRepo.Ping,
 		CORSOrigins: origins,
+		RateLimit:   rateLimiter.Middleware,
 		Logger:      log,
-	}))
+	})
 	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
 	go func() {
